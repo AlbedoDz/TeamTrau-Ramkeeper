@@ -290,7 +290,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 (app.icon, app.settings.auto_enable)
             });
             let text = format!("{} - freed {}", if wparam != 0 { "Cleaned" } else { "Cleaned with errors" }, format_bytes(lparam.max(0) as u64));
-            notify(NIM_MODIFY, hwnd, icon, &tooltip(0, 0, None, auto), Some(("ramkeeper", &text)));
+            // Keep the real tooltip (fresh numbers), not a placeholder, while the balloon is shown.
+            let tip = match snapshot() {
+                Ok(s) => tooltip(s.physical.percent(), s.physical.available, s.lists.map(|l| l.standby_total), auto),
+                Err(_) => "ramkeeper".to_string(),
+            };
+            notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", &text)));
         }
         WM_POWERBROADCAST => match wparam {
             // SAFETY: timer calls on our own window.
