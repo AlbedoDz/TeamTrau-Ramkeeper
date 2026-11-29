@@ -22,6 +22,8 @@ usage:
   ramkeeper idle [--apply] [--seconds N]
                             list idle background programs (never the foreground one); trim with --apply
   ramkeeper diag [--deep]   system health report using signed Sysinternals tools (timer, startup, unsigned modules)
+  ramkeeper timer [--detect | --apply | --revert]
+                            find programs holding the system timer at 1 ms, make Windows ignore their request
 
 clean without options uses the manual mask from ramkeeper.ini (default: system file cache,
 priority-0 standby, combine lists, registry cache). --full selects every area.
@@ -217,6 +219,59 @@ fn run_idle(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+fn show_resolution(label: &str) {
+    match ramkeeper_core::timer::resolution() {
+        Some(r) => println!("{label}: {:.3} ms ({})", r.current_ms(), if r.is_raised() { "raised above the 15.6 ms default" } else { "default" }),
+        None => println!("{label}: unavailable"),
+    }
+}
+
+fn run_timer(args: &[String]) -> Result<bool, String> {
+    use ramkeeper_core::timer;
+    let cfg = settings();
+    show_resolution("system timer resolution");
+    if args.iter().any(|a| a == "--detect") {
+        println!("\nwatching which programs request a fine timer (about 20 s, needs an elevated terminal)...");
+        let dir = config::default_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("APPDATA is not set")?;
+        let requests = timer::detect(&dir)?;
+        if requests.is_empty() {
+            println!("no outstanding timer requests found.");
+        }
+        for r in &requests {
+            println!("  {:>6.2} ms  {:<28} pid {}", r.period_100ns as f64 / 10_000.0, r.image_name(), r.pid);
+        }
+        if !requests.is_empty() {
+            let names: Vec<&str> = requests.iter().map(|r| r.image_name()).collect();
+            println!("\nto stop them from raising the timer, put these image names in TimerIgnore (settings file), e.g.\n  TimerIgnore={}", names.join(","));
+            println!("Pick programs that do not need precise timing (not video calls, music or capture tools).");
+        }
+        return Ok(true);
+    }
+    let revert = args.iter().any(|a| a == "--revert");
+    if !revert && !args.iter().any(|a| a == "--apply") {
+        println!("\nTimerIgnore in the settings file: {}", if cfg.timer_ignore.is_empty() { "(empty)".to_string() } else { cfg.timer_ignore.join(", ") });
+        println!("`ramkeeper timer --detect` finds the culprits (elevated terminal); `--apply` / `--revert` set or clear the flag now.");
+        return Ok(true);
+    }
+    let names = Exclusions::new(cfg.timer_ignore.clone());
+    if names.is_empty() {
+        return Err("TimerIgnore is empty: nothing to apply to (run --detect first)".into());
+    }
+    let results = timer::apply(&names, !revert).map_err(|e| e.to_string())?;
+    for a in &results {
+        match a.result {
+            Ok(()) => println!("  {}  {} (pid {})", if revert { "restored" } else { "ignoring timer requests of" }, a.name, a.pid),
+            Err(code) => println!("  could not change {} (pid {}): Win32 error {code}", a.name, a.pid),
+        }
+    }
+    if results.is_empty() {
+        println!("none of the listed programs is running.");
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    show_resolution("system timer resolution now");
+    Ok(results.iter().all(|a| a.result.is_ok()))
+}
+
 fn run_diag(args: &[String]) -> Result<bool, String> {
     use ramkeeper_core::sysint;
     let cfg = settings();
@@ -315,6 +370,7 @@ fn main() -> ExitCode {
         Some("tune") => run_tune(&args[1..]),
         Some("idle") => run_idle(&args[1..]),
         Some("diag") => run_diag(&args[1..]),
+        Some("timer") => run_timer(&args[1..]),
         Some("settings") => run_settings(),
         Some("help" | "--help" | "-h" | "/?") | None => {
             println!("{USAGE}");

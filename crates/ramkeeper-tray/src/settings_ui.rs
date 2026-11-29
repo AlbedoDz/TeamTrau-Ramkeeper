@@ -27,6 +27,7 @@ const ID_EXCLUSIONS: i32 = 107;
 const ID_OPTIMIZE: i32 = 108;
 const ID_INFO: i32 = 109;
 const ID_IDLE: i32 = 110;
+const ID_TIMER: i32 = 111;
 const ID_AUTO_AREA: i32 = 120;
 const ID_MANUAL_AREA: i32 = 140;
 const BS_AUTOCHECKBOX: u32 = 0x3;
@@ -129,6 +130,7 @@ fn fill(hwnd: HWND, s: &Settings) {
         }
     }
     set_text(hwnd, ID_EXCLUSIONS, &s.exclusions.join(", "));
+    set_text(hwnd, ID_TIMER, &s.timer_ignore.join(", "));
 }
 
 fn read(hwnd: HWND, base: &Settings) -> Settings {
@@ -148,6 +150,7 @@ fn read(hwnd: HWND, base: &Settings) -> Settings {
         exclusions: get_text(hwnd, ID_EXCLUSIONS).split(',').map(str::to_string).collect(),
         idle_trim: checked(ID_IDLE),
         sysinternals_dir: base.sysinternals_dir.clone(),
+        timer_ignore: get_text(hwnd, ID_TIMER).split(',').map(str::to_string).collect(),
     }
     .clamped()
 }
@@ -227,10 +230,12 @@ fn create_controls(hwnd: HWND) {
     ui.label(hwnd, "* can stall the machine while pages are read back in.", (14, 386, 490, 18));
     ui.label(hwnd, "Protected processes (comma separated, never trimmed):", (14, 408, 490, 18));
     ui.edit(hwnd, (14, 428, 490, 24), ID_EXCLUSIONS, false);
-    ui.add(hwnd, "STATIC", "Press \"Optimize for this PC\" to get values sized for this machine.", 0, 0, (14, 460, 490, 134), ID_INFO);
-    ui.add(hwnd, "BUTTON", "Optimize for this PC", WS_TABSTOP, 0, (14, 602, 160, 28), ID_OPTIMIZE);
-    ui.add(hwnd, "BUTTON", "Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, (344, 602, 78, 28), 1);
-    ui.add(hwnd, "BUTTON", "Cancel", WS_TABSTOP, 0, (428, 602, 76, 28), 2);
+    ui.label(hwnd, "Programs not allowed to raise the system timer (comma separated; saves CPU wake-ups):", (14, 460, 490, 18));
+    ui.edit(hwnd, (14, 480, 490, 24), ID_TIMER, false);
+    ui.add(hwnd, "STATIC", "Press \"Optimize for this PC\" to get values sized for this machine.", 0, 0, (14, 512, 490, 134), ID_INFO);
+    ui.add(hwnd, "BUTTON", "Optimize for this PC", WS_TABSTOP, 0, (14, 654, 160, 28), ID_OPTIMIZE);
+    ui.add(hwnd, "BUTTON", "Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, (344, 654, 78, 28), 1);
+    ui.add(hwnd, "BUTTON", "Cancel", WS_TABSTOP, 0, (428, 654, 76, 28), 2);
     fill(hwnd, &settings);
 }
 
@@ -287,7 +292,7 @@ pub fn open(current: Settings, on_saved: OnSaved) {
         };
         RegisterClassW(&wc); // fails harmlessly when already registered
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: scale(518), bottom: scale(644) };
+        let mut r = RECT { left: 0, top: 0, right: scale(518), bottom: scale(696) };
         AdjustWindowRectEx(&mut r, style, 0, WS_EX_CONTROLPARENT);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;

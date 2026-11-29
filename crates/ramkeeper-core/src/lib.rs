@@ -10,6 +10,7 @@ pub mod policy;
 pub mod privilege;
 pub mod process;
 pub mod sysint;
+pub mod timer;
 pub mod tune;
 pub mod volume;
 

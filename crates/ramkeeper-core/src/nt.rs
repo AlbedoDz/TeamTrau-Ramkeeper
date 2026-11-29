@@ -80,6 +80,16 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn NtSetSystemInformation(class: u32, info: *mut c_void, len: u32) -> i32;
     fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    fn NtQueryTimerResolution(maximum: *mut u32, minimum: *mut u32, current: *mut u32) -> i32;
+}
+
+/// System timer resolution in 100 ns units: (coarsest, finest, current).
+/// A current value far below the coarsest (15.6 ms = 156250) means some program raised it.
+pub fn timer_resolution() -> Option<(u32, u32, u32)> {
+    let (mut coarsest, mut finest, mut current) = (0u32, 0u32, 0u32);
+    // SAFETY: three valid u32 out-pointers.
+    let status = unsafe { NtQueryTimerResolution(&mut coarsest, &mut finest, &mut current) };
+    (status >= 0).then_some((coarsest, finest, current))
 }
 
 fn check(status: i32, operation: &'static str) -> Result<(), Error> {

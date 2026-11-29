@@ -31,6 +31,8 @@ pub struct Settings {
     pub idle_trim: bool,
     /// Folder holding the Sysinternals tools used by `ramkeeper diag` (empty: search common places).
     pub sysinternals_dir: String,
+    /// Programs whose request for a high-resolution system timer is ignored (image names).
+    pub timer_ignore: Vec<String>,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             exclusions: Vec::new(),
             idle_trim: true,
             sysinternals_dir: String::new(),
+            timer_ignore: Vec::new(),
         }
     }
 }
@@ -98,6 +101,9 @@ impl Settings {
         if let Some(v) = m.get("exclusions") {
             self.exclusions = v.split(',').filter_map(crate::process::normalize).collect();
         }
+        if let Some(v) = m.get("timerignore") {
+            self.timer_ignore = v.split(',').filter_map(crate::process::normalize).collect();
+        }
         if let Some(v) = m.get("sysinternalsdir") {
             self.sysinternals_dir = v.trim().trim_matches('"').to_string();
         }
@@ -111,6 +117,7 @@ impl Settings {
         self.auto_areas = Areas(self.auto_areas.0 & 0xFF);
         self.manual_areas = Areas(self.manual_areas.0 & 0xFF);
         self.exclusions = self.exclusions.iter().filter_map(|n| crate::process::normalize(n)).collect();
+        self.timer_ignore = self.timer_ignore.iter().filter_map(|n| crate::process::normalize(n)).collect();
         self
     }
 
@@ -138,7 +145,7 @@ impl Settings {
         format!(
             "[{SECTION}]\r\nAutoreductEnable={}\r\nAutoreductValue={}\r\nAutoreductIntervalEnable={}\r\n\
              AutoreductIntervalValue={}\r\nAutoMask={}\r\nReductMask2={}\r\nIsAllowStandbyListCleanup={}\r\n\
-             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\n",
+             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\nTimerIgnore={}\r\n",
             b(self.auto_enable),
             self.load_percent,
             b(self.interval_enable),
@@ -150,6 +157,7 @@ impl Settings {
             self.exclusions.join(","),
             b(self.idle_trim),
             self.sysinternals_dir,
+            self.timer_ignore.join(","),
         )
     }
 

@@ -207,7 +207,26 @@ fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<Str
     });
 }
 
+thread_local! {
+    static TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Programs listed in TimerIgnore lose the flag when they restart, so it is re-applied every ~60 s.
+fn reapply_timer_flags() {
+    let due = TICKS.with(|t| {
+        let n = t.get();
+        t.set(n.wrapping_add(1));
+        n % 30 == 0
+    });
+    if !due {
+        return;
+    }
+    let names = APP.with(|a| Exclusions::new(a.borrow().settings.timer_ignore.clone()));
+    let _ = ramkeeper_core::timer::apply(&names, true);
+}
+
 fn tick(hwnd: HWND) {
+    reapply_timer_flags();
     let Some(input) = refresh(hwnd) else { return };
     let (decision, allow, exclusions, busy, idle) = APP.with(|a| {
         let app = a.borrow();
