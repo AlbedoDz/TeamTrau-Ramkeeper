@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 ramkeeper-core = { path = "../ramkeeper-core" }
 
+[build-dependencies]
+ramkeeper-res = { path = "../ramkeeper-res" }
+
 [dependencies.windows-sys]
 workspace = true
 features = [

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ramkeeper-core", "crates/ramkeeper-app", "crates/ramkeeper-tray"]
+members = ["crates/ramkeeper-core", "crates/ramkeeper-app", "crates/ramkeeper-tray", "crates/ramkeeper-res"]
 resolver = "3"
 
 [workspace.package]
