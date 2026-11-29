@@ -1,0 +1,25 @@
+[package]
+name = "ramkeeper-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ramkeeper tray application: live RAM percentage icon and policy-driven cleaning"
+
+[[bin]]
+name = "ramkeeper-tray"
+path = "src/main.rs"
+
+[dependencies]
+ramkeeper-core = { path = "../ramkeeper-core" }
+
+[dependencies.windows-sys]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]

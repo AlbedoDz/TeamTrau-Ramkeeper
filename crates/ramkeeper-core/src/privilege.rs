@@ -40,6 +40,30 @@ impl Drop for Token {
     }
 }
 
+/// True when the process runs with a full (elevated) administrator token.
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION};
+    let mut raw: HANDLE = core::ptr::null_mut();
+    // SAFETY: the pseudo handle is always valid; `raw` is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return false;
+    }
+    let token = Token(raw);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION and its exact size is passed.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
 pub fn enable(privilege: Privilege) -> Result<(), Error> {
     let name: Vec<u16> = privilege.name().encode_utf16().chain([0]).collect();
     let mut luid = LUID { LowPart: 0, HighPart: 0 };

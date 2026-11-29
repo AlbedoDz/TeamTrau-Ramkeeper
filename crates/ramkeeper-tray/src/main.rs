@@ -1,0 +1,392 @@
+//! ramkeeper tray: shows memory load as a tray icon and cleans according to the
+//! pure policy in `ramkeeper-core`. Cleaning runs on a worker thread, the timer
+//! pauses while the machine sleeps, and no network code exists.
+
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+use ramkeeper_core::config::{self, Settings};
+use ramkeeper_core::policy::{Decision, Input};
+use ramkeeper_core::privilege::is_elevated;
+use ramkeeper_core::process::Exclusions;
+use ramkeeper_core::{clean, format_bytes, snapshot, Areas, CleanOptions};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_CLEAN_DONE: u32 = WM_APP + 2;
+const TIMER_ID: usize = 1;
+const TICK_MS: u32 = 2000;
+const ID_CLEAN: usize = 1;
+const ID_AUTO: usize = 2;
+const ID_RELOAD: usize = 3;
+const ID_EXIT: usize = 4;
+const PBT_APMSUSPEND: usize = 0x4;
+const PBT_APMRESUMESUSPEND: usize = 0x7;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+
+struct App {
+    settings: Settings,
+    last_clean: Option<Instant>,
+    percent: Option<u32>,
+    icon: HICON,
+    busy: bool,
+    taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<App> = RefCell::new(App {
+        settings: Settings::default(),
+        last_clean: None,
+        percent: None,
+        icon: core::ptr::null_mut(),
+        busy: false,
+        taskbar_created: 0,
+    });
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn copy_wide<const N: usize>(dst: &mut [u16; N], s: &str) {
+    let mut n = 0;
+    for (i, c) in s.encode_utf16().take(N - 1).enumerate() {
+        dst[i] = c;
+        n = i + 1;
+    }
+    dst[n] = 0;
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    config::default_path()
+}
+
+fn load_settings() -> Settings {
+    settings_path().map(|p| config::load(&p)).unwrap_or_default()
+}
+
+/// Draws a small icon with the percentage on a green/orange/red background.
+fn make_icon(percent: u32) -> HICON {
+    // SAFETY: standard GDI sequence; every created object is released before returning.
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let screen = GetDC(core::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let color = CreateCompatibleBitmap(screen, size, size);
+        let mask = CreateBitmap(size, size, 1, 1, core::ptr::null());
+
+        let old = SelectObject(dc, mask);
+        PatBlt(dc, 0, 0, size, size, BLACKNESS); // all-zero mask = fully opaque
+        SelectObject(dc, color);
+
+        let bg = if percent >= 90 {
+            rgb(0xEC, 0x1C, 0x24)
+        } else if percent >= 70 {
+            rgb(0xFF, 0x80, 0x40)
+        } else {
+            rgb(0x00, 0x80, 0x40)
+        };
+        let brush = CreateSolidBrush(bg);
+        let mut rect = RECT { left: 0, top: 0, right: size, bottom: size };
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
+        let height = if percent >= 100 { size * 9 / 16 } else { size * 11 / 16 };
+        let face = wide("Segoe UI");
+        let font = CreateFontW(-height, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        let text = wide(&percent.min(100).to_string());
+        DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        SelectObject(dc, old);
+
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color);
+        DeleteObject(mask);
+        DeleteDC(dc);
+        ReleaseDC(core::ptr::null_mut(), screen);
+        icon
+    }
+}
+
+fn notify(op: u32, hwnd: HWND, icon: HICON, tip: &str, balloon: Option<(&str, &str)>) {
+    // SAFETY: NOTIFYICONDATAW is plain data; cbSize and hWnd are set before the call.
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        copy_wide(&mut nid.szTip, tip);
+        if let Some((title, text)) = balloon {
+            nid.uFlags |= NIF_INFO;
+            copy_wide(&mut nid.szInfoTitle, title);
+            copy_wide(&mut nid.szInfo, text);
+            nid.dwInfoFlags = NIIF_INFO;
+        }
+        Shell_NotifyIconW(op, &nid);
+    }
+}
+
+fn tooltip(percent: u32, available: u64, standby: Option<u64>, auto: bool) -> String {
+    let mut s = format!("RAM {percent}% - available {}", format_bytes(available));
+    if let Some(sb) = standby {
+        s.push_str(&format!("\r\nstandby cache {}", format_bytes(sb)));
+    }
+    s.push_str(if auto { "\r\nauto-clean on" } else { "\r\nauto-clean off" });
+    s
+}
+
+/// Refreshes the icon when the percentage changed; returns the policy input.
+fn refresh(hwnd: HWND) -> Option<Input> {
+    let snap = snapshot().ok()?;
+    let percent = snap.physical.percent();
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        if app.percent != Some(percent) {
+            let old = app.icon;
+            app.icon = make_icon(percent);
+            app.percent = Some(percent);
+            let tip = tooltip(percent, snap.physical.available, snap.lists.map(|l| l.standby_total), app.settings.auto_enable);
+            notify(NIM_MODIFY, hwnd, app.icon, &tip, None);
+            if !old.is_null() {
+                // SAFETY: the previous icon is no longer referenced by the shell after NIM_MODIFY.
+                unsafe { DestroyIcon(old) };
+            }
+        }
+        Some(Input {
+            load_percent: percent,
+            low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0),
+            since_last_clean: app.last_clean.map(|t| t.elapsed()),
+        })
+    })
+}
+
+fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>) {
+    if !is_elevated() {
+        let (icon, tip) = APP.with(|a| (a.borrow().icon, "RAM cleaning needs administrator rights".to_string()));
+        notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", "Cleaning needs administrator rights. Restart ramkeeper-tray and accept the UAC prompt.")));
+        return;
+    }
+    let started = APP.with(|a| {
+        let mut app = a.borrow_mut();
+        !std::mem::replace(&mut app.busy, true)
+    });
+    if !started {
+        return;
+    }
+    let target = hwnd as usize;
+    std::thread::spawn(move || {
+        let options = CleanOptions { areas, allow_freeze_prone: allow_freeze, exclusions: Exclusions::new(exclusions) };
+        let (ok, gained) = match clean(&options) {
+            Ok(r) => (r.outcomes.iter().all(|(_, o)| o.is_ok()), r.gained()),
+            Err(_) => (false, 0),
+        };
+        // SAFETY: posting to a window handle owned by the UI thread; failure is harmless.
+        unsafe { PostMessageW(target as HWND, WM_CLEAN_DONE, usize::from(ok), gained.min(isize::MAX as u64) as isize) };
+    });
+}
+
+fn tick(hwnd: HWND) {
+    let Some(input) = refresh(hwnd) else { return };
+    let (decision, allow, exclusions, busy) = APP.with(|a| {
+        let app = a.borrow();
+        let policy = app.settings.policy();
+        (
+            app.settings.auto_enable.then(|| policy.evaluate(input)),
+            policy.allow_freeze_prone,
+            app.settings.exclusions.clone(),
+            app.busy,
+        )
+    });
+    if let (Some(Decision::Clean(areas)), false) = (decision, busy) {
+        start_clean(hwnd, areas, allow, exclusions);
+    }
+}
+
+fn manual_clean(hwnd: HWND) {
+    let (areas, allow, exclusions) = APP.with(|a| {
+        let app = a.borrow();
+        (app.settings.manual_areas, app.settings.allow_freeze_prone, app.settings.exclusions.clone())
+    });
+    start_clean(hwnd, areas, allow, exclusions);
+}
+
+fn show_menu(hwnd: HWND) {
+    let auto = APP.with(|a| a.borrow().settings.auto_enable);
+    // SAFETY: standard popup menu sequence on the UI thread.
+    unsafe {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, ID_CLEAN, wide("Clean now").as_ptr());
+        AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTO, wide("Auto-clean").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide("Reload settings").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, core::ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+}
+
+fn toggle_auto() {
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        app.settings.auto_enable = !app.settings.auto_enable;
+        if let Some(p) = settings_path() {
+            let _ = config::save_atomic(&p, &app.settings);
+        }
+        app.percent = None; // force the tooltip to refresh
+    });
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER if wparam == TIMER_ID => tick(hwnd),
+        WM_TRAY => match lparam as u32 {
+            WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+            WM_LBUTTONDBLCLK => manual_clean(hwnd),
+            _ => {}
+        },
+        WM_COMMAND => match wparam & 0xFFFF {
+            ID_CLEAN => manual_clean(hwnd),
+            ID_AUTO => toggle_auto(),
+            ID_RELOAD => APP.with(|a| {
+                let mut app = a.borrow_mut();
+                app.settings = load_settings();
+                app.percent = None;
+            }),
+            // SAFETY: destroying our own window from its window procedure.
+            ID_EXIT => unsafe {
+                DestroyWindow(hwnd);
+            },
+            _ => {}
+        },
+        WM_CLEAN_DONE => {
+            let (icon, auto) = APP.with(|a| {
+                let mut app = a.borrow_mut();
+                app.busy = false;
+                app.last_clean = Some(Instant::now());
+                app.percent = None;
+                (app.icon, app.settings.auto_enable)
+            });
+            let text = format!("{} - freed {}", if wparam != 0 { "Cleaned" } else { "Cleaned with errors" }, format_bytes(lparam.max(0) as u64));
+            notify(NIM_MODIFY, hwnd, icon, &tooltip(0, 0, None, auto), Some(("ramkeeper", &text)));
+        }
+        WM_POWERBROADCAST => match wparam {
+            // SAFETY: timer calls on our own window.
+            PBT_APMSUSPEND => unsafe {
+                KillTimer(hwnd, TIMER_ID);
+            },
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                // do not clean right after waking up just because time "passed" while asleep
+                APP.with(|a| a.borrow_mut().last_clean = Some(Instant::now()));
+                unsafe { SetTimer(hwnd, TIMER_ID, TICK_MS, None) };
+            }
+            _ => {}
+        },
+        // SAFETY: remove the icon and end the message loop.
+        WM_DESTROY => unsafe {
+            let icon = APP.with(|a| a.borrow().icon);
+            notify(NIM_DELETE, hwnd, icon, "", None);
+            PostQuitMessage(0);
+        },
+        _ => {
+            let created = APP.with(|a| a.borrow().taskbar_created);
+            if msg == created && created != 0 {
+                // Explorer restarted: put the icon back.
+                let (icon, tip) = APP.with(|a| (a.borrow().icon, "RAM".to_string()));
+                notify(NIM_ADD, hwnd, icon, &tip, None);
+            }
+            // SAFETY: default handling for every message we ignore.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+    }
+    0
+}
+
+fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let file = wide(&exe.to_string_lossy());
+    // SAFETY: NUL terminated strings that outlive the call.
+    let r = unsafe { ShellExecuteW(core::ptr::null_mut(), wide("runas").as_ptr(), file.as_ptr(), core::ptr::null(), core::ptr::null(), SW_SHOWNORMAL) };
+    r as usize > 32
+}
+
+fn main() {
+    let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+    if !is_elevated() && !no_elevate && relaunch_elevated() {
+        return;
+    }
+
+    // Single instance (per session). A same-session process could squat the name, which only stops us from starting.
+    // SAFETY: NUL terminated name; the handle is intentionally kept for the process lifetime.
+    unsafe {
+        CreateMutexW(core::ptr::null(), 0, wide("Local\\ramkeeper-tray").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        app.settings = load_settings();
+        // SAFETY: plain registration of a window message.
+        app.taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    });
+
+    // SAFETY: standard window-class registration, hidden window creation and message loop.
+    unsafe {
+        let hinst = GetModuleHandleW(core::ptr::null());
+        let class = wide("ramkeeper-tray-window");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: core::ptr::null_mut(),
+            hCursor: core::ptr::null_mut(),
+            hbrBackground: core::ptr::null_mut(),
+            lpszMenuName: core::ptr::null(),
+            lpszClassName: class.as_ptr(),
+        };
+        if RegisterClassW(&wc) == 0 {
+            return;
+        }
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("ramkeeper").as_ptr(), 0, 0, 0, 0, 0, core::ptr::null_mut(), core::ptr::null_mut(), hinst, core::ptr::null());
+        if hwnd.is_null() {
+            return;
+        }
+        let icon = make_icon(0);
+        APP.with(|a| a.borrow_mut().icon = icon);
+        notify(NIM_ADD, hwnd, icon, "ramkeeper", None);
+        tick(hwnd);
+        SetTimer(hwnd, TIMER_ID, TICK_MS, None);
+
+        let mut msg: MSG = core::mem::zeroed();
+        while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
