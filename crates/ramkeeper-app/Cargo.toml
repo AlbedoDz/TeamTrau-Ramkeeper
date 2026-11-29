@@ -13,5 +13,9 @@ path = "src/main.rs"
 [dependencies]
 ramkeeper-core = { path = "../ramkeeper-core" }
 
+[dependencies.windows-sys]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Console"]
+
 [build-dependencies]
 ramkeeper-res = { path = "../ramkeeper-res" }

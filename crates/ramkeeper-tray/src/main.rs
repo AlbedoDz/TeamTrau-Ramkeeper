@@ -4,6 +4,8 @@
 
 #![windows_subsystem = "windows"]
 
+mod settings_ui;
+
 use std::cell::RefCell;
 use std::time::Instant;
 
@@ -11,7 +13,7 @@ use ramkeeper_core::config::{self, Settings};
 use ramkeeper_core::policy::{Decision, Input};
 use ramkeeper_core::privilege::is_elevated;
 use ramkeeper_core::process::Exclusions;
-use ramkeeper_core::{clean, format_bytes, snapshot, Areas, CleanOptions};
+use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,6 +29,7 @@ const ID_CLEAN: usize = 1;
 const ID_AUTO: usize = 2;
 const ID_RELOAD: usize = 3;
 const ID_EXIT: usize = 4;
+const ID_SETTINGS: usize = 5;
 const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -236,7 +239,8 @@ fn show_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, ID_CLEAN, wide("Clean now").as_ptr());
         AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTO, wide("Auto-clean").as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide("Reload settings").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Settings...").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide("Reload settings file").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
@@ -246,6 +250,36 @@ fn show_menu(hwnd: HWND) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
+}
+
+fn apply_saved(s: Settings) {
+    APP.with(|a| {
+        let mut app = a.borrow_mut();
+        app.settings = s;
+        app.percent = None; // refresh icon tooltip on the next tick
+    });
+}
+
+fn open_settings() {
+    let current = APP.with(|a| a.borrow().settings.clone());
+    settings_ui::open(current, apply_saved);
+}
+
+/// First run: no settings file yet, so size the settings for this machine and save them.
+fn first_run_tune() -> Option<String> {
+    let path = settings_path()?;
+    if path.exists() {
+        return None;
+    }
+    let machine = tune::detect().ok()?;
+    let rec = tune::recommend(&machine);
+    config::save_atomic(&path, &rec.settings).ok()?;
+    Some(format!(
+        "Settings tuned for this PC ({} RAM): clean at {}%, protect {} program(s). Open Settings to review.",
+        format_bytes(machine.total_ram),
+        rec.settings.load_percent,
+        rec.settings.exclusions.len()
+    ))
 }
 
 fn toggle_auto() {
@@ -270,6 +304,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_COMMAND => match wparam & 0xFFFF {
             ID_CLEAN => manual_clean(hwnd),
             ID_AUTO => toggle_auto(),
+            ID_SETTINGS => open_settings(),
             ID_RELOAD => APP.with(|a| {
                 let mut app = a.borrow_mut();
                 app.settings = load_settings();
@@ -352,12 +387,21 @@ fn main() {
         }
     }
 
+    let first_run_note = first_run_tune();
     APP.with(|a| {
         let mut app = a.borrow_mut();
         app.settings = load_settings();
         // SAFETY: plain registration of a window message.
         app.taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     });
+    // SAFETY: themed (v6) common controls for the settings window.
+    unsafe {
+        let icc = windows_sys::Win32::UI::Controls::INITCOMMONCONTROLSEX {
+            dwSize: size_of::<windows_sys::Win32::UI::Controls::INITCOMMONCONTROLSEX>() as u32,
+            dwICC: windows_sys::Win32::UI::Controls::ICC_STANDARD_CLASSES,
+        };
+        windows_sys::Win32::UI::Controls::InitCommonControlsEx(&icc);
+    }
 
     // SAFETY: standard window-class registration, hidden window creation and message loop.
     unsafe {
@@ -386,10 +430,21 @@ fn main() {
         APP.with(|a| a.borrow_mut().icon = icon);
         notify(NIM_ADD, hwnd, icon, "ramkeeper", None);
         tick(hwnd);
+        if let Some(note) = &first_run_note {
+            let (icon, tip) = APP.with(|a| (a.borrow().icon, "ramkeeper".to_string()));
+            notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", note)));
+        }
         SetTimer(hwnd, TIMER_ID, TICK_MS, None);
+        if std::env::args().any(|a| a == "--settings") {
+            open_settings();
+        }
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
+            let dialog = settings_ui::window();
+            if !dialog.is_null() && IsDialogMessageW(dialog, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

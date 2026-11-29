@@ -1,4 +1,4 @@
-//! Per-process working-set trimming with an exclusion list.
+//! Process enumeration and per-process working-set trimming with an exclusion list.
 //!
 //! The global `MemoryEmptyWorkingSets` command trims every process, including
 //! games, capture tools and remote-desktop hosts, forcing them to page memory
@@ -48,42 +48,56 @@ fn exe_name(entry: &PROCESSENTRY32W) -> String {
     String::from_utf16_lossy(&entry.szExeFile[..end])
 }
 
-/// Trims every process not in `exclusions`. Returns (trimmed, failed); processes that deny
-/// access (protected or system) are skipped silently, as they cannot be trimmed anyway.
-pub fn trim_working_sets(exclusions: &Exclusions) -> Result<(u32, u32), Error> {
+/// (pid, image name) of every running process.
+fn processes() -> Result<Vec<(u32, String)>, Error> {
     // SAFETY: no pointer arguments.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
         return Err(Error::Win32 { operation: "CreateToolhelp32Snapshot", code: unsafe { GetLastError() } });
     }
+    // SAFETY: PROCESSENTRY32W is plain data; dwSize is set before every call.
     let mut entry: PROCESSENTRY32W = unsafe { core::mem::zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    let (mut trimmed, mut failed) = (0u32, 0u32);
-    // SAFETY: `entry.dwSize` is initialised and `snap` is a live snapshot handle.
+    let mut list = Vec::new();
     let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
     while more {
-        let pid = entry.th32ProcessID;
-        if pid != 0 && !exclusions.contains(&exe_name(&entry)) {
-            // SAFETY: plain OpenProcess; the handle is closed below.
-            let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid) };
-            if h.is_null() {
-                if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
-                    failed += 1;
-                }
-            } else {
-                // SAFETY: `h` is a live process handle with the required access.
-                if unsafe { K32EmptyWorkingSet(h) } != 0 { trimmed += 1 } else { failed += 1 }
-                unsafe { CloseHandle(h) };
-            }
-        }
+        list.push((entry.th32ProcessID, exe_name(&entry)));
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        // SAFETY: same invariants as above.
         more = unsafe { Process32NextW(snap, &mut entry) } != 0;
     }
     let last = unsafe { GetLastError() };
     unsafe { CloseHandle(snap) };
     if last != ERROR_NO_MORE_FILES {
         return Err(Error::Win32 { operation: "Process32NextW", code: last });
+    }
+    Ok(list)
+}
+
+/// Normalised, de-duplicated names of the running processes.
+pub fn running_names() -> Result<Vec<String>, Error> {
+    let set: BTreeSet<String> = processes()?.into_iter().filter_map(|(_, n)| normalize(&n)).collect();
+    Ok(set.into_iter().collect())
+}
+
+/// Trims every process not in `exclusions`. Returns (trimmed, failed); processes that deny
+/// access (protected or system) are skipped silently, as they cannot be trimmed anyway.
+pub fn trim_working_sets(exclusions: &Exclusions) -> Result<(u32, u32), Error> {
+    let (mut trimmed, mut failed) = (0u32, 0u32);
+    for (pid, name) in processes()? {
+        if pid == 0 || exclusions.contains(&name) {
+            continue;
+        }
+        // SAFETY: plain OpenProcess; the handle is closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid) };
+        if h.is_null() {
+            if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+                failed += 1;
+            }
+        } else {
+            // SAFETY: `h` is a live process handle with the required access.
+            if unsafe { K32EmptyWorkingSet(h) } != 0 { trimmed += 1 } else { failed += 1 }
+            unsafe { CloseHandle(h) };
+        }
     }
     Ok((trimmed, failed))
 }
@@ -107,5 +121,15 @@ mod tests {
         assert!(!ex.contains("notepad.exe"));
         assert!(!Exclusions::default().contains("steam"));
         assert!(Exclusions::default().is_empty());
+    }
+
+    #[test]
+    fn running_names_includes_this_test_process() {
+        let names = running_names().expect("process list");
+        assert!(!names.is_empty());
+        let me = std::env::current_exe().unwrap();
+        let stem = normalize(me.file_name().unwrap().to_str().unwrap()).unwrap();
+        // Windows truncates nothing here, so the test binary must be listed.
+        assert!(names.contains(&stem), "{stem} not in {} names", names.len());
     }
 }

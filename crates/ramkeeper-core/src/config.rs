@@ -93,6 +93,17 @@ impl Settings {
         }
     }
 
+    /// Forces every numeric field into its valid range (used for values typed in a UI).
+    pub fn clamped(mut self) -> Settings {
+        self.load_percent = self.load_percent.clamp(1, 100);
+        self.interval_minutes = self.interval_minutes.clamp(1, 1440);
+        self.low_standby_mib = self.low_standby_mib.min(1 << 20);
+        self.auto_areas = Areas(self.auto_areas.0 & 0xFF);
+        self.manual_areas = Areas(self.manual_areas.0 & 0xFF);
+        self.exclusions = self.exclusions.iter().filter_map(|n| crate::process::normalize(n)).collect();
+        self
+    }
+
     pub fn from_ini(text: &str) -> Settings {
         let mut s = Settings::default();
         s.apply(&parse_section(text, SECTION));
@@ -206,6 +217,22 @@ mod tests {
         assert_eq!(s.load_percent, 100);
         assert_eq!(s.interval_minutes, 1);
         assert_eq!(s.auto_areas, Areas(0xFF));
+    }
+
+    #[test]
+    fn ui_values_are_clamped_and_names_cleaned() {
+        let s = Settings {
+            load_percent: 0,
+            interval_minutes: 99_999,
+            low_standby_mib: u32::MAX,
+            auto_areas: Areas(0xFFFF),
+            exclusions: vec![" Steam.EXE ".into(), "  ".into()],
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!((s.load_percent, s.interval_minutes, s.low_standby_mib), (1, 1440, 1 << 20));
+        assert_eq!(s.auto_areas, Areas(0xFF));
+        assert_eq!(s.exclusions, vec!["steam".to_string()]);
     }
 
     #[test]

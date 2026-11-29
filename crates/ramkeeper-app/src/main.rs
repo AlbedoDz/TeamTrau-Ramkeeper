@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ramkeeper_core::config::{self, Settings};
 use ramkeeper_core::policy::{Decision, Input, Skip};
 use ramkeeper_core::process::Exclusions;
-use ramkeeper_core::{clean, format_bytes, snapshot, Areas, CleanOptions, Detail, Report};
+use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions, Detail, Report};
 
 const USAGE: &str = "\
 ramkeeper - targeted Windows RAM cleaning
@@ -16,6 +16,8 @@ usage:
   ramkeeper clean [--full] [--areas MASK] [--allow-freeze] [--exclude NAME]...
   ramkeeper auto [--once]
   ramkeeper import          copy compatible settings from Mem Reduct (read-only on its file)
+  ramkeeper tune [--apply]  recommend settings from this machine's RAM and running programs
+  ramkeeper settings        show the settings file and its current values
 
 clean without options uses the manual mask from ramkeeper.ini (default: system file cache,
 priority-0 standby, combine lists, registry cache). --full selects every area.
@@ -142,6 +144,54 @@ fn run_import() -> Result<bool, String> {
     Ok(true)
 }
 
+fn run_tune(args: &[String]) -> Result<bool, String> {
+    let machine = tune::detect().map_err(|e| e.to_string())?;
+    let rec = tune::recommend(&machine);
+    let current = settings();
+    println!("this machine: {} RAM, {} processes running\n", format_bytes(machine.total_ram), machine.running.len());
+    println!("why these values:");
+    for r in &rec.reasons {
+        println!("  - {r}");
+    }
+    let row = |label: &str, now: String, rec: String| println!("  {label:<26} {now:<14} -> {rec}");
+    println!("\n  {:<26} {:<14}    recommended", "setting", "current");
+    row("auto-clean", current.auto_enable.to_string(), rec.settings.auto_enable.to_string());
+    row("clean at % used", current.load_percent.to_string(), rec.settings.load_percent.to_string());
+    row("priority-0 standby MiB", current.low_standby_mib.to_string(), rec.settings.low_standby_mib.to_string());
+    row("auto areas (mask)", format!("0x{:02X}", current.auto_areas.0), format!("0x{:02X}", rec.settings.auto_areas.0));
+    row("manual areas (mask)", format!("0x{:02X}", current.manual_areas.0), format!("0x{:02X}", rec.settings.manual_areas.0));
+    row("protected processes", current.exclusions.join(","), rec.settings.exclusions.join(","));
+    if args.iter().any(|a| a == "--apply") {
+        let path = config::default_path().ok_or("APPDATA is not set")?;
+        config::save_atomic(&path, &rec.settings).map_err(|e| e.to_string())?;
+        println!("\napplied: wrote {}", path.display());
+    } else {
+        println!("\nnothing changed. Run `ramkeeper tune --apply` to save these values.");
+    }
+    Ok(true)
+}
+
+fn run_settings() -> Result<bool, String> {
+    let path = config::default_path().ok_or("APPDATA is not set")?;
+    println!("settings file: {}\n{}", path.display(), if path.exists() { "" } else { "(not created yet: built-in defaults are in use)\n" });
+    print!("{}", settings().to_ini());
+    Ok(true)
+}
+
+/// True when this process owns its console, i.e. it was started by double-clicking in Explorer.
+fn owns_console() -> bool {
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer holds 2 entries and its length is passed.
+    unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 }
+}
+
+fn pause_if_own_console() {
+    if owns_console() {
+        println!("\nThis is a command line tool: open a terminal to give it arguments.\nPress Enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -149,21 +199,27 @@ fn main() -> ExitCode {
         Some("clean") => run_clean(&args[1..]),
         Some("auto") => run_auto(args.iter().any(|a| a == "--once")),
         Some("import") => run_import(),
+        Some("tune") => run_tune(&args[1..]),
+        Some("settings") => run_settings(),
         Some("help" | "--help" | "-h" | "/?") | None => {
             println!("{USAGE}");
+            pause_if_own_console();
             return ExitCode::SUCCESS;
         }
         Some(other) => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
+            pause_if_own_console();
             return ExitCode::from(2);
         }
     };
-    match result {
+    let code = match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(3),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
-    }
+    };
+    pause_if_own_console();
+    code
 }

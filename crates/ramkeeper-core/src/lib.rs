@@ -8,6 +8,7 @@ pub mod nt;
 pub mod policy;
 pub mod privilege;
 pub mod process;
+pub mod tune;
 pub mod volume;
 
 use privilege::Privilege;
