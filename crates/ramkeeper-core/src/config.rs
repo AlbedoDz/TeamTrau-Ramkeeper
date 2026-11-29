@@ -33,6 +33,8 @@ pub struct Settings {
     pub sysinternals_dir: String,
     /// Programs whose request for a high-resolution system timer is ignored (image names).
     pub timer_ignore: Vec<String>,
+    /// "auto" (follow Windows), "en" or "vi".
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -50,7 +52,17 @@ impl Default for Settings {
             idle_trim: true,
             sysinternals_dir: String::new(),
             timer_ignore: Vec::new(),
+            language: "auto".to_string(),
         }
+    }
+}
+
+/// Anything that is not clearly English or Vietnamese means "auto".
+fn normalize_language(v: &str) -> String {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "vi" | "vietnamese" | "tieng viet" | "tiếng việt" => "vi".to_string(),
+        "en" | "english" => "en".to_string(),
+        _ => "auto".to_string(),
     }
 }
 
@@ -101,6 +113,9 @@ impl Settings {
         if let Some(v) = m.get("exclusions") {
             self.exclusions = v.split(',').filter_map(crate::process::normalize).collect();
         }
+        if let Some(v) = m.get("language") {
+            self.language = normalize_language(v);
+        }
         if let Some(v) = m.get("timerignore") {
             self.timer_ignore = v.split(',').filter_map(crate::process::normalize).collect();
         }
@@ -118,6 +133,7 @@ impl Settings {
         self.manual_areas = Areas(self.manual_areas.0 & 0xFF);
         self.exclusions = self.exclusions.iter().filter_map(|n| crate::process::normalize(n)).collect();
         self.timer_ignore = self.timer_ignore.iter().filter_map(|n| crate::process::normalize(n)).collect();
+        self.language = normalize_language(&self.language);
         self
     }
 
@@ -145,7 +161,7 @@ impl Settings {
         format!(
             "[{SECTION}]\r\nAutoreductEnable={}\r\nAutoreductValue={}\r\nAutoreductIntervalEnable={}\r\n\
              AutoreductIntervalValue={}\r\nAutoMask={}\r\nReductMask2={}\r\nIsAllowStandbyListCleanup={}\r\n\
-             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\nTimerIgnore={}\r\n",
+             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\nTimerIgnore={}\r\nLanguage={}\r\n",
             b(self.auto_enable),
             self.load_percent,
             b(self.interval_enable),
@@ -158,7 +174,13 @@ impl Settings {
             b(self.idle_trim),
             self.sysinternals_dir,
             self.timer_ignore.join(","),
+            self.language,
         )
+    }
+
+    /// The interface language in effect (resolves "auto" against Windows).
+    pub fn lang(&self) -> crate::i18n::Lang {
+        crate::i18n::Lang::from_setting(&self.language)
     }
 
     pub fn policy(&self) -> AutoPolicy {
@@ -253,6 +275,18 @@ mod tests {
         assert_eq!((s.load_percent, s.interval_minutes, s.low_standby_mib), (1, 1440, 1 << 20));
         assert_eq!(s.auto_areas, Areas(0xFF));
         assert_eq!(s.exclusions, vec!["steam".to_string()]);
+    }
+
+    #[test]
+    fn language_is_normalised_and_round_trips() {
+        assert_eq!(Settings::from_ini("[ramkeeper]\nLanguage=VI\n").language, "vi");
+        assert_eq!(Settings::from_ini("[ramkeeper]\nLanguage=English\n").language, "en");
+        assert_eq!(Settings::from_ini("[ramkeeper]\nLanguage=klingon\n").language, "auto");
+        assert_eq!(Settings::from_ini("[ramkeeper]\nLanguage=\n").language, "auto");
+        let s = Settings { language: "vi".into(), ..Default::default() };
+        assert_eq!(Settings::from_ini(&s.to_ini()).language, "vi");
+        assert_eq!(s.lang(), crate::i18n::Lang::Vi);
+        assert_eq!(Settings { language: "en".into(), ..Default::default() }.lang(), crate::i18n::Lang::En);
     }
 
     #[test]

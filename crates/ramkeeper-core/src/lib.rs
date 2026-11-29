@@ -5,10 +5,12 @@ use std::fmt;
 
 pub mod background;
 pub mod config;
+pub mod i18n;
 pub mod nt;
 pub mod policy;
 pub mod privilege;
 pub mod process;
+pub mod startup;
 pub mod sysint;
 pub mod timer;
 pub mod tune;

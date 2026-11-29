@@ -11,8 +11,8 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
 
 | Binary | Purpose |
 |---|---|
-| `ramkeeper.exe` | command line: `stats`, `clean`, `auto`, `tune`, `idle`, `diag`, `timer`, `settings`, `import` |
-| `ramkeeper-tray.exe` | tray icon with live memory %, "Clean now", settings window, policy-driven auto cleaning |
+| `ramkeeper.exe` | command line: `stats`, `clean`, `auto`, `tune`, `idle`, `diag`, `timer`, `startup`, `settings`, `import` |
+| `ramkeeper-tray.exe` | tray icon with live memory %, "Clean now", tabbed settings window (English / Vietnamese), policy-driven auto cleaning |
 
 ## What is different from a typical memory cleaner
 
@@ -30,6 +30,22 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
 - Settings are an INI file (`%APPDATA%\ramkeeper\ramkeeper.ini`), written atomically, size-capped when read, numbers clamped.
   Compatible keys can be imported from Mem Reduct with `ramkeeper import`.
 - No network code, no auto-updater.
+
+## Settings window, language and start with Windows
+
+- **Settings...** (tray menu) has four tabs: General, Memory areas, Programs, Startup. Focusing or hovering any option shows
+  a detailed description of what it does (in the pane at the bottom and as a tooltip). Nothing is saved until **Save**.
+- **Language**: English or Vietnamese (Tiếng Việt), or "Auto" which follows the Windows display language or regional format.
+  `ramkeeper.exe help` is available in both languages too (`Language=en|vi` in the settings file).
+- **Start with Windows (minimized)**: adds a Run entry (`HKCU\...\Run`) that starts `ramkeeper-tray.exe --minimized` at sign-in.
+  This needs no administrator rights, but because cleaning needs them Windows shows a UAC prompt at every sign-in.
+- **Skip the UAC prompt (optional)**: additionally registers a Task Scheduler task with the highest privileges and no trigger;
+  the Run entry then starts that task instead of asking for UAC. Because an elevated task is a privilege-escalation risk if
+  the program file can be replaced by an ordinary process, it is **refused unless `ramkeeper-tray.exe` is in a protected folder**
+  (Program Files or Windows), and creating it needs an elevated process. The task XML is written to a new, unpredictably
+  named file that is pinned read-only (no write, delete or rename) and verified before `schtasks` reads it.
+  Command line equivalent: `ramkeeper startup --enable [--no-uac] | --disable | --status`.
+  To use it, copy both executables to e.g. `C:\Program Files\ramkeeper\`, start the tray from there elevated, open Settings, Startup.
 
 ## Build
 
@@ -52,7 +68,9 @@ Run `ramkeeper.exe clean` from an elevated terminal. The tray asks for elevation
 - Tested on one machine (Windows 11 26H2, 23.4 GiB RAM). Auto-clean and idle trimming were not measured under real memory pressure.
 - Executables are **not code-signed**; SmartScreen or antivirus may warn. Check the SHA-256 of release files.
 - Sysinternals integration verifies the signature but does not pin the publisher name.
-- English only. No hotkey, no localization.
+- English and Vietnamese for the tray and settings window and for `help`; other command output (tables of numbers) is English only. No hotkey.
+- The elevated task was verified end to end (created from a protected folder, highest privileges, no trigger, removed again).
+  The real sign-in sequence (Run entry starts the task) was not exercised across a log-off.
 
 ## License
 

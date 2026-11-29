@@ -10,6 +10,7 @@ description = "Windows RAM statistics, targeted memory-list cleaning and a pure 
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Security_WinTrust",

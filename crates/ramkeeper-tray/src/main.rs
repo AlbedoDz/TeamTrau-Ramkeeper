@@ -5,15 +5,18 @@
 #![windows_subsystem = "windows"]
 
 mod settings_ui;
+mod strings;
 
 use std::cell::RefCell;
 use std::time::Instant;
 
 use ramkeeper_core::config::{self, Settings};
+use ramkeeper_core::i18n::Lang;
 use ramkeeper_core::policy::{Decision, Input};
+use ramkeeper_core::startup;
 use ramkeeper_core::privilege::is_elevated;
 use ramkeeper_core::process::Exclusions;
-use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions};
+use ramkeeper_core::{clean, snapshot, tune, Areas, CleanOptions};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -148,13 +151,9 @@ fn notify(op: u32, hwnd: HWND, icon: HICON, tip: &str, balloon: Option<(&str, &s
     }
 }
 
-fn tooltip(percent: u32, available: u64, standby: Option<u64>, auto: bool) -> String {
-    let mut s = format!("RAM {percent}% - available {}", format_bytes(available));
-    if let Some(sb) = standby {
-        s.push_str(&format!("\r\nstandby cache {}", format_bytes(sb)));
-    }
-    s.push_str(if auto { "\r\nauto-clean on" } else { "\r\nauto-clean off" });
-    s
+/// The interface language in effect. Do not call while `APP` is borrowed.
+fn lang() -> Lang {
+    APP.with(|a| a.borrow().settings.lang())
 }
 
 /// Refreshes the icon when the percentage changed; returns the policy input.
@@ -167,7 +166,7 @@ fn refresh(hwnd: HWND) -> Option<Input> {
             let old = app.icon;
             app.icon = make_icon(percent);
             app.percent = Some(percent);
-            let tip = tooltip(percent, snap.physical.available, snap.lists.map(|l| l.standby_total), app.settings.auto_enable);
+            let tip = strings::tooltip(app.settings.lang(), percent, snap.physical.available, snap.lists.map(|l| l.standby_total), app.settings.auto_enable);
             notify(NIM_MODIFY, hwnd, app.icon, &tip, None);
             if !old.is_null() {
                 // SAFETY: the previous icon is no longer referenced by the shell after NIM_MODIFY.
@@ -184,8 +183,9 @@ fn refresh(hwnd: HWND) -> Option<Input> {
 
 fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>, idle_trim: bool) {
     if !is_elevated() {
-        let (icon, tip) = APP.with(|a| (a.borrow().icon, "RAM cleaning needs administrator rights".to_string()));
-        notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", "Cleaning needs administrator rights. Restart ramkeeper-tray and accept the UAC prompt.")));
+        let t = strings::tr(lang());
+        let icon = APP.with(|a| a.borrow().icon);
+        notify(NIM_MODIFY, hwnd, icon, t.needs_admin_tip, Some(("ramkeeper", t.needs_admin_balloon)));
         return;
     }
     let started = APP.with(|a| {
@@ -257,12 +257,13 @@ fn show_menu(hwnd: HWND) {
     // SAFETY: standard popup menu sequence on the UI thread.
     unsafe {
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, ID_CLEAN, wide("Clean now").as_ptr());
-        AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTO, wide("Auto-clean").as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Settings...").as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide("Reload settings file").as_ptr());
+        let t = strings::tr(lang());
+        AppendMenuW(menu, MF_STRING, ID_CLEAN, wide(t.menu_clean).as_ptr());
+        AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTO, wide(t.menu_auto).as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide(t.menu_settings).as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide(t.menu_reload).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
-        AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, wide(t.menu_exit).as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
@@ -294,12 +295,7 @@ fn first_run_tune() -> Option<String> {
     let machine = tune::detect().ok()?;
     let rec = tune::recommend(&machine);
     config::save_atomic(&path, &rec.settings).ok()?;
-    Some(format!(
-        "Settings tuned for this PC ({} RAM): clean at {}%, protect {} program(s). Open Settings to review.",
-        format_bytes(machine.total_ram),
-        rec.settings.load_percent,
-        rec.settings.exclusions.len()
-    ))
+    Some(strings::first_run_balloon(rec.settings.lang(), machine.total_ram, rec.settings.load_percent, rec.settings.exclusions.len()))
 }
 
 fn toggle_auto() {
@@ -337,22 +333,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             _ => {}
         },
         WM_CLEAN_DONE => {
-            let (icon, auto) = APP.with(|a| {
+            let (icon, auto, lang) = APP.with(|a| {
                 let mut app = a.borrow_mut();
                 app.busy = false;
                 app.last_clean = Some(Instant::now());
                 app.percent = None;
-                (app.icon, app.settings.auto_enable)
+                (app.icon, app.settings.auto_enable, app.settings.lang())
             });
             // "Available" includes reusable cache, so this is not memory freed from programs and not a speed-up.
-            let text = format!(
-                "{} - available memory +{} (mostly reusable cache)",
-                if wparam != 0 { "Cleaned" } else { "Cleaned with errors" },
-                format_bytes(lparam.max(0) as u64)
-            );
+            let text = strings::cleaned_balloon(lang, wparam != 0, lparam.max(0) as u64);
             // Keep the real tooltip (fresh numbers), not a placeholder, while the balloon is shown.
             let tip = match snapshot() {
-                Ok(s) => tooltip(s.physical.percent(), s.physical.available, s.lists.map(|l| l.standby_total), auto),
+                Ok(s) => strings::tooltip(lang, s.physical.percent(), s.physical.available, s.lists.map(|l| l.standby_total), auto),
                 Err(_) => "ramkeeper".to_string(),
             };
             notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", &text)));
@@ -397,16 +389,36 @@ fn relaunch_elevated() -> bool {
     r as usize > 32
 }
 
+/// Gets an elevated tray. Preferred: start the elevated task (no UAC prompt), which exists only if
+/// the user enabled it and the program sits in a protected folder. Fallback: the normal UAC prompt.
+fn start_elevated() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if task_possible() && startup::task_points_to(startup::TASK_NAME, &exe) && startup::task_run(startup::TASK_NAME) {
+            return true;
+        }
+    }
+    relaunch_elevated()
+}
+
+/// The elevated task can only exist when the program is in a protected folder; skip the schtasks
+/// queries entirely otherwise so a normal start costs nothing.
+fn task_possible() -> bool {
+    std::env::current_exe().is_ok_and(|exe| startup::exe_is_protected(&exe))
+}
+
 fn main() {
+    // `--minimized` is accepted (the Run entry passes it): the tray has no main window, so it always starts minimized.
     let no_elevate = std::env::args().any(|a| a == "--no-elevate");
-    if !is_elevated() && !no_elevate && relaunch_elevated() {
+    if !is_elevated() && !no_elevate && start_elevated() {
         return;
     }
 
     // Single instance (per session). A same-session process could squat the name, which only stops us from starting.
+    // RAMKEEPER_INSTANCE lets a test copy run beside the real tray.
+    let mutex_name = format!("Local\\ramkeeper-tray{}", std::env::var("RAMKEEPER_INSTANCE").unwrap_or_default());
     // SAFETY: NUL terminated name; the handle is intentionally kept for the process lifetime.
     unsafe {
-        CreateMutexW(core::ptr::null(), 0, wide("Local\\ramkeeper-tray").as_ptr());
+        CreateMutexW(core::ptr::null(), 0, wide(&mutex_name).as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }

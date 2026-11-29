@@ -9,30 +9,92 @@ use ramkeeper_core::policy::{Decision, Input, Skip};
 use ramkeeper_core::process::Exclusions;
 use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions, Detail, Report};
 
-const USAGE: &str = "\
+const USAGE_EN: &str = "\
 ramkeeper - targeted Windows RAM cleaning
 
 usage:
   ramkeeper stats
-  ramkeeper clean [--full] [--areas MASK] [--allow-freeze] [--exclude NAME]...
+      Show physical memory, commit charge, the memory lists (free, modified, standby) and the file cache.
+  ramkeeper clean [--full] [--areas MASK] [--allow-freeze] [--exclude NAME]... [--idle | --no-idle]
+      Clean now. Without options it uses the manual areas of the settings file (default: system file
+      cache, priority-0 standby, combine lists, registry cache). --full selects every area, --areas takes a
+      bit mask (0x01 working set ... 0x80 modified file cache), --allow-freeze is required to include the
+      standby list and modified page list (they can freeze the PC), --exclude protects a program from being
+      trimmed one by one, --idle also trims idle background programs. Needs an elevated terminal.
   ramkeeper auto [--once]
-  ramkeeper import          copy compatible settings from Mem Reduct (read-only on its file)
-  ramkeeper tune [--apply]  recommend settings from this machine's RAM and running programs
-  ramkeeper settings        show the settings file and its current values
+      Evaluate the automatic policy (memory use limit, optional interval, priority-0 standby size) and clean
+      when due. --once checks a single time and exits; otherwise it keeps running.
   ramkeeper idle [--apply] [--seconds N]
-                            list idle background programs (never the foreground one); trim with --apply
-  ramkeeper diag [--deep]   system health report using signed Sysinternals tools (timer, startup, unsigned modules)
+      List idle background programs (measured over N seconds, never the foreground program or its siblings);
+      trim them only with --apply.
+  ramkeeper tune [--apply]
+      Recommend settings from this machine's RAM and the programs running now, with the reason for each
+      value. --apply saves them.
   ramkeeper timer [--detect | --apply | --revert]
-                            find programs holding the system timer at 1 ms, make Windows ignore their request
+      Find programs that hold the system timer at 1 ms (--detect, elevated terminal) and make Windows ignore
+      their request (--apply) or undo it (--revert). Lowers CPU wake-ups and battery use.
+  ramkeeper startup [--enable [--no-uac] | --disable | --status]
+      Start ramkeeper-tray with Windows, minimized, through the Run entry. --no-uac also creates an elevated
+      task so no UAC prompt appears; it is refused unless ramkeeper-tray.exe is in a protected folder such
+      as C:\\Program Files, and needs an elevated terminal.
+  ramkeeper diag [--deep]
+      Health report using signed Sysinternals tools: timer resolution, startup entries, and (with --deep)
+      unsigned modules loaded in running programs.
+  ramkeeper settings
+      Show the settings file and its current values.
+  ramkeeper import
+      Copy the compatible settings from Mem Reduct (its file is only read).
 
-clean without options uses the manual mask from ramkeeper.ini (default: system file cache,
-priority-0 standby, combine lists, registry cache). --full selects every area.
---allow-freeze is required to include the standby list and modified page list.
---exclude protects a process from working-set trimming (selects per-process mode).
-Cleaning needs an elevated prompt.";
+Language: set Language=en or Language=vi in the settings file (default: follow Windows).";
+
+const USAGE_VI: &str = "\
+ramkeeper - dọn bộ nhớ RAM Windows có chọn lọc
+
+cách dùng:
+  ramkeeper stats
+      Hiện RAM vật lý, bộ nhớ commit, các danh sách bộ nhớ (trống, chờ ghi, standby) và bộ đệm file.
+  ramkeeper clean [--full] [--areas MASK] [--allow-freeze] [--exclude TÊN]... [--idle | --no-idle]
+      Dọn ngay. Không có tùy chọn thì dùng các vùng dọn thủ công trong file cài đặt (mặc định: bộ đệm file
+      hệ thống, standby ưu tiên 0, gộp trang trùng, bộ đệm registry). --full chọn mọi vùng, --areas nhận một
+      mặt nạ bit (0x01 working set ... 0x80 dữ liệu file chờ ghi), --allow-freeze bắt buộc để dùng standby
+      list và modified page list (có thể làm máy đứng), --exclude bảo vệ một chương trình khỏi bị thu hẹp
+      riêng lẻ, --idle thu hẹp thêm các chương trình nền đang rảnh. Cần terminal chạy quyền quản trị.
+  ramkeeper auto [--once]
+      Đánh giá chính sách tự động (giới hạn mức dùng bộ nhớ, chu kỳ tùy chọn, dung lượng standby ưu tiên 0)
+      và dọn khi đến lúc. --once chỉ kiểm tra một lần rồi thoát; nếu không sẽ chạy liên tục.
+  ramkeeper idle [--apply] [--seconds N]
+      Liệt kê chương trình nền đang rảnh (đo trong N giây, không bao giờ gồm chương trình đang dùng hay các
+      tiến trình cùng tên); chỉ thu hẹp khi có --apply.
+  ramkeeper tune [--apply]
+      Gợi ý cài đặt theo dung lượng RAM và các chương trình đang chạy, kèm lý do cho từng giá trị.
+      --apply sẽ lưu lại.
+  ramkeeper timer [--detect | --apply | --revert]
+      Tìm chương trình đang giữ timer hệ thống ở 1 ms (--detect, terminal quyền quản trị) và làm Windows bỏ
+      qua yêu cầu của chúng (--apply) hoặc hoàn tác (--revert). Giảm số lần CPU bị đánh thức, tiết kiệm pin.
+  ramkeeper startup [--enable [--no-uac] | --disable | --status]
+      Khởi động ramkeeper-tray cùng Windows, thu nhỏ, qua mục Run. --no-uac tạo thêm tác vụ quyền cao để
+      không hiện hộp thoại UAC; bị từ chối nếu ramkeeper-tray.exe không nằm trong thư mục được bảo vệ như
+      C:\\Program Files, và cần terminal quyền quản trị.
+  ramkeeper diag [--deep]
+      Báo cáo sức khỏe bằng công cụ Sysinternals đã ký: độ phân giải timer, mục khởi động, và (với --deep)
+      các module chưa ký đang nạp trong chương trình đang chạy.
+  ramkeeper settings
+      Hiện file cài đặt và các giá trị hiện tại.
+  ramkeeper import
+      Chép các cài đặt tương thích từ Mem Reduct (chỉ đọc file của nó).
+
+Ngôn ngữ: đặt Language=en hoặc Language=vi trong file cài đặt (mặc định: theo Windows).";
 
 fn settings() -> Settings {
     config::default_path().map(|p| config::load(&p)).unwrap_or_default()
+}
+
+fn lang() -> ramkeeper_core::i18n::Lang {
+    settings().lang()
+}
+
+fn usage() -> &'static str {
+    lang().pick(USAGE_EN, USAGE_VI)
 }
 
 fn print_stats() -> Result<(), String> {
@@ -171,7 +233,7 @@ fn run_tune(args: &[String]) -> Result<bool, String> {
     let current = settings();
     println!("this machine: {} RAM, {} processes running\n", format_bytes(machine.total_ram), machine.running.len());
     println!("why these values:");
-    for r in &rec.reasons {
+    for r in rec.texts(lang()) {
         println!("  - {r}");
     }
     let row = |label: &str, now: String, rec: String| println!("  {label:<26} {now:<14} -> {rec}");
@@ -339,6 +401,58 @@ fn sysinternals_dir(cfg: &Settings) -> Option<std::path::PathBuf> {
     ramkeeper_core::sysint::locate(&cfg.sysinternals_dir)
 }
 
+/// Run entry and optional elevated task for the tray program that sits next to this executable.
+fn run_startup(args: &[String]) -> Result<bool, String> {
+    use ramkeeper_core::startup;
+    let l = lang();
+    let tray = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("ramkeeper-tray.exe");
+    if !tray.is_file() {
+        return Err(format!("{} {}", tray.display(), l.pick("not found next to ramkeeper.exe", "không tìm thấy cạnh ramkeeper.exe")));
+    }
+    let show = |label: &str| {
+        let st = startup::state(&tray);
+        let yn = |v: bool| if v { l.pick("yes", "có") } else { l.pick("no", "không") };
+        println!("{label}");
+        println!("  {}: {}", l.pick("program", "chương trình"), tray.display());
+        println!("  {}: {}", l.pick("protected folder", "thư mục được bảo vệ"), yn(startup::exe_is_protected(&tray)));
+        println!("  {}: {}", l.pick("Run entry", "mục Run"), yn(st.run_key));
+        println!("  {}: {}", l.pick("elevated task (no UAC prompt)", "tác vụ quyền cao (không hỏi UAC)"), yn(st.task));
+    };
+    if args.iter().any(|a| a == "--disable") {
+        startup::run_key_set(startup::RUN_VALUE, None).map_err(|e| e.to_string())?;
+        startup::task_delete(startup::TASK_NAME)?;
+        show(l.pick("start-up disabled.", "đã tắt khởi động cùng Windows."));
+        return Ok(true);
+    }
+    if args.iter().any(|a| a == "--enable") {
+        startup::run_key_set(startup::RUN_VALUE, Some(&startup::run_command(&tray))).map_err(|e| e.to_string())?;
+        if args.iter().any(|a| a == "--no-uac") {
+            let desc = l.pick("Starts ramkeeper-tray with administrator rights without a UAC prompt.", "Khởi động ramkeeper-tray với quyền quản trị mà không hỏi UAC.");
+            match startup::task_create(startup::TASK_NAME, &tray, desc) {
+                Ok(()) => {}
+                Err(startup::TaskRefusal::UnprotectedLocation) => {
+                    show(l.pick("Run entry created, elevated task NOT created.", "Đã tạo mục Run, CHƯA tạo tác vụ quyền cao."));
+                    return Err(l
+                        .pick(
+                            "the program is not in a protected folder (such as C:\\Program Files); copy it there and run it from there",
+                            "chương trình không nằm trong thư mục được bảo vệ (như C:\\Program Files); hãy chép vào đó và chạy từ đó",
+                        )
+                        .to_string());
+                }
+                Err(startup::TaskRefusal::NotElevated) => {
+                    show(l.pick("Run entry created, elevated task NOT created.", "Đã tạo mục Run, CHƯA tạo tác vụ quyền cao."));
+                    return Err(l.pick("creating the task needs an elevated terminal", "tạo tác vụ cần terminal quyền quản trị").to_string());
+                }
+                Err(startup::TaskRefusal::Failed(e)) => return Err(e),
+            }
+        }
+        show(l.pick("start-up enabled.", "đã bật khởi động cùng Windows."));
+        return Ok(true);
+    }
+    show(l.pick("start-up status:", "trạng thái khởi động cùng Windows:"));
+    Ok(true)
+}
+
 fn run_settings() -> Result<bool, String> {
     let path = config::default_path().ok_or("APPDATA is not set")?;
     println!("settings file: {}\n{}", path.display(), if path.exists() { "" } else { "(not created yet: built-in defaults are in use)\n" });
@@ -371,14 +485,15 @@ fn main() -> ExitCode {
         Some("idle") => run_idle(&args[1..]),
         Some("diag") => run_diag(&args[1..]),
         Some("timer") => run_timer(&args[1..]),
+        Some("startup") => run_startup(&args[1..]),
         Some("settings") => run_settings(),
         Some("help" | "--help" | "-h" | "/?") | None => {
-            println!("{USAGE}");
+            println!("{}", usage());
             pause_if_own_console();
             return ExitCode::SUCCESS;
         }
         Some(other) => {
-            eprintln!("unknown command: {other}\n\n{USAGE}");
+            eprintln!("{}: {other}\n\n{}", lang().pick("unknown command", "lệnh không hợp lệ"), usage());
             pause_if_own_console();
             return ExitCode::from(2);
         }
