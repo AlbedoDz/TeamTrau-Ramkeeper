@@ -68,7 +68,15 @@ pub fn recommend(machine: &Machine) -> Recommendation {
         "Automatic cleaning is off: with this much RAM Windows manages memory well on its own.".to_string()
     });
 
-    let standby_mib = (total / MIB * 4 / 100).clamp(256, 2048) / 64 * 64;
+    s.idle_trim = total <= 32 * GIB;
+    reasons.push(if s.idle_trim {
+        "When memory is tight, only idle background programs are trimmed (never the program you are using, nor its siblings)."
+            .to_string()
+    } else {
+        "Idle-program trimming is off: this much RAM is rarely under pressure.".to_string()
+    });
+
+    let standby_mib =(total / MIB * 4 / 100).clamp(256, 2048) / 64 * 64;
     s.low_standby_mib = standby_mib as u32;
     reasons.push(format!(
         "Purge the least valuable cache (standby priority 0) only above {standby_mib} MiB (about 4% of RAM)."

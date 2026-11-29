@@ -26,6 +26,7 @@ const ID_FREEZE: i32 = 106;
 const ID_EXCLUSIONS: i32 = 107;
 const ID_OPTIMIZE: i32 = 108;
 const ID_INFO: i32 = 109;
+const ID_IDLE: i32 = 110;
 const ID_AUTO_AREA: i32 = 120;
 const ID_MANUAL_AREA: i32 = 140;
 const BS_AUTOCHECKBOX: u32 = 0x3;
@@ -121,6 +122,7 @@ fn fill(hwnd: HWND, s: &Settings) {
         SetDlgItemInt(hwnd, ID_INTERVAL, s.interval_minutes, 0);
         SetDlgItemInt(hwnd, ID_STANDBY, s.low_standby_mib, 0);
         CheckDlgButton(hwnd, ID_FREEZE, u32::from(s.allow_freeze_prone));
+        CheckDlgButton(hwnd, ID_IDLE, u32::from(s.idle_trim));
         for (i, a) in Areas::ORDER.iter().enumerate() {
             CheckDlgButton(hwnd, ID_AUTO_AREA + i as i32, u32::from(s.auto_areas.contains(*a)));
             CheckDlgButton(hwnd, ID_MANUAL_AREA + i as i32, u32::from(s.manual_areas.contains(*a)));
@@ -144,6 +146,8 @@ fn read(hwnd: HWND, base: &Settings) -> Settings {
         allow_freeze_prone: checked(ID_FREEZE),
         low_standby_mib: get_num(hwnd, ID_STANDBY, base.low_standby_mib),
         exclusions: get_text(hwnd, ID_EXCLUSIONS).split(',').map(str::to_string).collect(),
+        idle_trim: checked(ID_IDLE),
+        sysinternals_dir: base.sysinternals_dir.clone(),
     }
     .clamped()
 }
@@ -212,20 +216,21 @@ fn create_controls(hwnd: HWND) {
     ui.label(hwnd, "MiB (0 = off)", (286, 108, 120, 20));
     ui.check(hwnd, "Allow standby list and modified page list in automatic cleaning (can freeze the PC)", (14, 136, 490, 22), ID_FREEZE);
 
+    ui.check(hwnd, "Trim idle background programs when cleaning (never the program in use or its siblings)", (14, 160, 490, 22), ID_IDLE);
     for (col, (title, first)) in [("Automatic cleaning areas", ID_AUTO_AREA), ("Manual cleaning areas", ID_MANUAL_AREA)].into_iter().enumerate() {
         let x = 14 + col as i32 * 254;
-        ui.add(hwnd, "BUTTON", title, BS_GROUPBOX, 0, (x, 168, 240, 190), -1);
+        ui.add(hwnd, "BUTTON", title, BS_GROUPBOX, 0, (x, 192, 240, 190), -1);
         for (i, a) in Areas::ORDER.iter().enumerate() {
-            ui.check(hwnd, &area_label(*a), (x + 12, 192 + i as i32 * 20, 220, 20), first + i as i32);
+            ui.check(hwnd, &area_label(*a), (x + 12, 216 + i as i32 * 20, 220, 20), first + i as i32);
         }
     }
-    ui.label(hwnd, "* can stall the machine while pages are read back in.", (14, 362, 490, 18));
-    ui.label(hwnd, "Protected processes (comma separated, never trimmed one by one):", (14, 384, 490, 18));
-    ui.edit(hwnd, (14, 404, 490, 24), ID_EXCLUSIONS, false);
-    ui.add(hwnd, "STATIC", "Press \"Optimize for this PC\" to get values sized for this machine.", 0, 0, (14, 436, 490, 134), ID_INFO);
-    ui.add(hwnd, "BUTTON", "Optimize for this PC", WS_TABSTOP, 0, (14, 578, 160, 28), ID_OPTIMIZE);
-    ui.add(hwnd, "BUTTON", "Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, (344, 578, 78, 28), 1);
-    ui.add(hwnd, "BUTTON", "Cancel", WS_TABSTOP, 0, (428, 578, 76, 28), 2);
+    ui.label(hwnd, "* can stall the machine while pages are read back in.", (14, 386, 490, 18));
+    ui.label(hwnd, "Protected processes (comma separated, never trimmed):", (14, 408, 490, 18));
+    ui.edit(hwnd, (14, 428, 490, 24), ID_EXCLUSIONS, false);
+    ui.add(hwnd, "STATIC", "Press \"Optimize for this PC\" to get values sized for this machine.", 0, 0, (14, 460, 490, 134), ID_INFO);
+    ui.add(hwnd, "BUTTON", "Optimize for this PC", WS_TABSTOP, 0, (14, 602, 160, 28), ID_OPTIMIZE);
+    ui.add(hwnd, "BUTTON", "Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, (344, 602, 78, 28), 1);
+    ui.add(hwnd, "BUTTON", "Cancel", WS_TABSTOP, 0, (428, 602, 76, 28), 2);
     fill(hwnd, &settings);
 }
 
@@ -282,7 +287,7 @@ pub fn open(current: Settings, on_saved: OnSaved) {
         };
         RegisterClassW(&wc); // fails harmlessly when already registered
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: scale(518), bottom: scale(620) };
+        let mut r = RECT { left: 0, top: 0, right: scale(518), bottom: scale(644) };
         AdjustWindowRectEx(&mut r, style, 0, WS_EX_CONTROLPARENT);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;

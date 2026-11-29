@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ramkeeper_core::config::{self, Settings};
+// (Settings is also used by sysinternals_dir)
 use ramkeeper_core::policy::{Decision, Input, Skip};
 use ramkeeper_core::process::Exclusions;
 use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions, Detail, Report};
@@ -18,6 +19,9 @@ usage:
   ramkeeper import          copy compatible settings from Mem Reduct (read-only on its file)
   ramkeeper tune [--apply]  recommend settings from this machine's RAM and running programs
   ramkeeper settings        show the settings file and its current values
+  ramkeeper idle [--apply] [--seconds N]
+                            list idle background programs (never the foreground one); trim with --apply
+  ramkeeper diag [--deep]   system health report using signed Sysinternals tools (timer, startup, unsigned modules)
 
 clean without options uses the manual mask from ramkeeper.ini (default: system file cache,
 priority-0 standby, combine lists, registry cache). --full selects every area.
@@ -46,8 +50,20 @@ fn print_stats() -> Result<(), String> {
     Ok(())
 }
 
+fn print_idle(r: &ramkeeper_core::background::IdleReport) {
+    println!("  ok      idle background programs ({} trimmed, {} failed, {} held before)", r.trimmed, r.failed, format_bytes(r.working_set_before));
+}
+
 fn print_report(r: &Report) -> bool {
     let mut ok = true;
+    match &r.idle {
+        Some(Ok(idle)) => print_idle(idle),
+        Some(Err(e)) => {
+            ok = false;
+            println!("  FAILED  idle background programs: {e}");
+        }
+        None => {}
+    }
     for (area, outcome) in &r.outcomes {
         match outcome {
             Ok(Detail::Done) => println!("  ok      {}", area.name()),
@@ -69,11 +85,14 @@ fn run_clean(args: &[String]) -> Result<bool, String> {
     let mut areas = cfg.manual_areas;
     let mut allow = cfg.allow_freeze_prone;
     let mut exclusions: Vec<String> = cfg.exclusions.clone();
+    let mut idle = cfg.idle_trim;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--full" => areas = Areas::ALL,
             "--allow-freeze" => allow = true,
+            "--idle" => idle = true,
+            "--no-idle" => idle = false,
             "--areas" => {
                 let v = it.next().ok_or("--areas needs a value")?;
                 let n = match v.strip_prefix("0x") {
@@ -87,8 +106,8 @@ fn run_clean(args: &[String]) -> Result<bool, String> {
             other => return Err(format!("unknown option: {other}")),
         }
     }
-    let options = CleanOptions { areas, allow_freeze_prone: allow, exclusions: Exclusions::new(exclusions) };
-    if options.effective().is_empty() {
+    let options = CleanOptions { areas, allow_freeze_prone: allow, exclusions: Exclusions::new(exclusions), idle_trim: idle };
+    if options.effective().is_empty() && !idle {
         return Err("no areas selected (freeze-prone areas need --allow-freeze)".into());
     }
     println!("cleaning:");
@@ -111,7 +130,7 @@ fn run_auto(once: bool) -> Result<bool, String> {
         match policy.evaluate(input) {
             Decision::Clean(areas) => {
                 println!("load {}%: cleaning", input.load_percent);
-                let options = CleanOptions { areas, allow_freeze_prone: policy.allow_freeze_prone, exclusions: exclusions.clone() };
+                let options = CleanOptions { areas, allow_freeze_prone: policy.allow_freeze_prone, exclusions: exclusions.clone(), idle_trim: cfg.idle_trim };
                 let report = clean(&options).map_err(|e| e.to_string())?;
                 let ok = print_report(&report);
                 last = Some(Instant::now());
@@ -171,6 +190,100 @@ fn run_tune(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Shows which idle background programs would be trimmed; trims them only with --apply.
+fn run_idle(args: &[String]) -> Result<bool, String> {
+    let cfg = settings();
+    let secs = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).clamp(1, 60);
+    println!("watching CPU use for {secs} s (the foreground program and its siblings are never touched)...");
+    let plan = ramkeeper_core::background::plan(&Exclusions::new(cfg.exclusions.clone()), &ramkeeper_core::background::IdlePolicy::default(), Duration::from_secs(secs))
+        .map_err(|e| e.to_string())?;
+    let total: u64 = plan.iter().map(|c| c.working_set).sum();
+    println!("{} idle background program(s) holding {} in their working sets:", plan.len(), format_bytes(total));
+    for c in plan.iter().take(15) {
+        println!("  {:>10}  {} (pid {})", format_bytes(c.working_set), c.name, c.pid);
+    }
+    if plan.len() > 15 {
+        println!("  ... and {} more", plan.len() - 15);
+    }
+    if args.iter().any(|a| a == "--apply") {
+        let before = snapshot().map_err(|e| e.to_string())?.physical.available;
+        let report = ramkeeper_core::background::apply(plan);
+        let after = snapshot().map_err(|e| e.to_string())?.physical.available;
+        print_idle(&report);
+        println!("available memory: {} -> {}", format_bytes(before), format_bytes(after));
+    } else {
+        println!("\nnothing changed. These pages are not lost: a trimmed program reads back what it needs when it runs again.\nAdd --apply to trim them.");
+    }
+    Ok(true)
+}
+
+fn run_diag(args: &[String]) -> Result<bool, String> {
+    use ramkeeper_core::sysint;
+    let cfg = settings();
+    let Some(dir) = sysinternals_dir(&cfg) else {
+        println!("Sysinternals folder not found. Set SysinternalsDir in the settings file or RAMKEEPER_SYSINTERNALS.");
+        return Ok(false);
+    };
+    println!("Sysinternals folder: {}\n", dir.display());
+
+    println!("1. system timer resolution (ClockRes)");
+    match sysint::run(&sysint::CLOCKRES, &dir) {
+        Ok(out) => match sysint::parse_clockres(&sysint::decode_text(&out)) {
+            Some(ms) if ms < 5.0 => println!("   {ms:.3} ms: a program is holding the timer at high resolution. Windows then wakes the CPU far more often\n   (battery, heat, background CPU). Find the culprit with an elevated `powercfg /energy` and close or reconfigure it."),
+            Some(ms) => println!("   {ms:.3} ms: normal."),
+            None => println!("   could not read the value."),
+        },
+        Err(e) => println!("   {e}"),
+    }
+
+    println!("\n2. startup and extension entries that are not Microsoft's (Autoruns, about 20 s)");
+    match sysint::run(&sysint::AUTORUNS, &dir) {
+        Ok(out) => {
+            let s = sysint::summarize_autoruns(&sysint::decode_text(&out));
+            println!("   {} entries, {} unverified.", s.total, s.unverified);
+            println!("   enabled at sign-in: {}", if s.logon.is_empty() { "none".to_string() } else { s.logon.iter().map(|(n, c)| if c.is_empty() { n.clone() } else { format!("{n} ({c})") }).collect::<Vec<_>>().join(", ") });
+            if s.stale.is_empty() {
+                println!("   no entries pointing at missing files.");
+            } else {
+                println!("   {} entries point at files that no longer exist (clutter, failed launches in the logs):", s.stale.len());
+                for (cat, name) in s.stale.iter().take(10) {
+                    println!("     [{cat}] {name}");
+                }
+            }
+        }
+        Err(e) => println!("   {e}"),
+    }
+
+    if args.iter().any(|a| a == "--deep") {
+        println!("\n3. unsigned modules loaded in running programs (ListDLLs, about 2 minutes)");
+        match sysint::run(&sysint::LISTDLLS_UNSIGNED, &dir) {
+            Ok(out) => {
+                let s = sysint::summarize_listdlls(&sysint::decode_text(&out));
+                println!("   {} unsigned file(s); {} processes could not be inspected{}.", s.modules.len(), s.inaccessible, if ramkeeper_core::privilege::is_elevated() { "" } else { " without administrator rights" });
+                let mut by_vendor: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                for path in s.modules.keys() {
+                    let dir = path.rsplit_once('\\').map_or("", |(d, _)| d);
+                    let folder: Vec<&str> = dir.split('\\').take(3).collect();
+                    *by_vendor.entry(folder.join("\\")).or_default() += 1;
+                }
+                let mut v: Vec<_> = by_vendor.into_iter().collect();
+                v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                for (folder, n) in v.iter().take(8) {
+                    println!("     {n:>3}  under {folder}");
+                }
+            }
+            Err(e) => println!("   {e}"),
+        }
+    } else {
+        println!("\n(add --deep to also list unsigned modules loaded in running programs; it takes about 2 minutes)");
+    }
+    Ok(true)
+}
+
+fn sysinternals_dir(cfg: &Settings) -> Option<std::path::PathBuf> {
+    ramkeeper_core::sysint::locate(&cfg.sysinternals_dir)
+}
+
 fn run_settings() -> Result<bool, String> {
     let path = config::default_path().ok_or("APPDATA is not set")?;
     println!("settings file: {}\n{}", path.display(), if path.exists() { "" } else { "(not created yet: built-in defaults are in use)\n" });
@@ -200,6 +313,8 @@ fn main() -> ExitCode {
         Some("auto") => run_auto(args.iter().any(|a| a == "--once")),
         Some("import") => run_import(),
         Some("tune") => run_tune(&args[1..]),
+        Some("idle") => run_idle(&args[1..]),
+        Some("diag") => run_diag(&args[1..]),
         Some("settings") => run_settings(),
         Some("help" | "--help" | "-h" | "/?") | None => {
             println!("{USAGE}");

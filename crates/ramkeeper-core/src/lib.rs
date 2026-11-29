@@ -3,11 +3,13 @@
 
 use std::fmt;
 
+pub mod background;
 pub mod config;
 pub mod nt;
 pub mod policy;
 pub mod privilege;
 pub mod process;
+pub mod sysint;
 pub mod tune;
 pub mod volume;
 
@@ -173,6 +175,8 @@ pub struct CleanOptions {
     pub areas: Areas,
     pub allow_freeze_prone: bool,
     pub exclusions: process::Exclusions,
+    /// Also trim idle background programs (observes for a few seconds first).
+    pub idle_trim: bool,
 }
 
 impl CleanOptions {
@@ -186,6 +190,7 @@ pub struct Report {
     pub before: Snapshot,
     pub after: Snapshot,
     pub outcomes: Vec<(Areas, Result<Detail, Error>)>,
+    pub idle: Option<Result<background::IdleReport, Error>>,
 }
 
 impl Report {
@@ -242,7 +247,11 @@ pub fn clean(options: &CleanOptions) -> Result<Report, Error> {
         .filter(|&a| areas.contains(a))
         .map(|a| (a, clean_area(a, options, build)))
         .collect();
-    Ok(Report { before, after: snapshot()?, outcomes })
+    let idle = options.idle_trim.then(|| {
+        let policy = background::IdlePolicy::default();
+        background::plan(&options.exclusions, &policy, std::time::Duration::from_secs(3)).map(background::apply)
+    });
+    Ok(Report { before, after: snapshot()?, outcomes, idle })
 }
 
 pub fn format_bytes(bytes: u64) -> String {

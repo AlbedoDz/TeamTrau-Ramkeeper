@@ -27,6 +27,10 @@ pub struct Settings {
     pub allow_freeze_prone: bool,
     pub low_standby_mib: u32,
     pub exclusions: Vec<String>,
+    /// Trim idle background programs (never the foreground one) as part of a clean.
+    pub idle_trim: bool,
+    /// Folder holding the Sysinternals tools used by `ramkeeper diag` (empty: search common places).
+    pub sysinternals_dir: String,
 }
 
 impl Default for Settings {
@@ -41,6 +45,8 @@ impl Default for Settings {
             allow_freeze_prone: false,
             low_standby_mib: 1024,
             exclusions: Vec::new(),
+            idle_trim: true,
+            sysinternals_dir: String::new(),
         }
     }
 }
@@ -88,8 +94,12 @@ impl Settings {
         self.low_standby_mib = get_num(m, "LowStandbyMiB", self.low_standby_mib, 0, 1 << 20);
         self.auto_areas = Areas(get_num(m, "AutoMask", self.auto_areas.0, 0, 0xFF));
         self.manual_areas = Areas(get_num(m, "ReductMask2", self.manual_areas.0, 0, 0xFF));
+        self.idle_trim = get_bool(m, "IdleTrim", self.idle_trim);
         if let Some(v) = m.get("exclusions") {
             self.exclusions = v.split(',').filter_map(crate::process::normalize).collect();
+        }
+        if let Some(v) = m.get("sysinternalsdir") {
+            self.sysinternals_dir = v.trim().trim_matches('"').to_string();
         }
     }
 
@@ -128,7 +138,7 @@ impl Settings {
         format!(
             "[{SECTION}]\r\nAutoreductEnable={}\r\nAutoreductValue={}\r\nAutoreductIntervalEnable={}\r\n\
              AutoreductIntervalValue={}\r\nAutoMask={}\r\nReductMask2={}\r\nIsAllowStandbyListCleanup={}\r\n\
-             LowStandbyMiB={}\r\nExclusions={}\r\n",
+             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\n",
             b(self.auto_enable),
             self.load_percent,
             b(self.interval_enable),
@@ -138,6 +148,8 @@ impl Settings {
             b(self.allow_freeze_prone),
             self.low_standby_mib,
             self.exclusions.join(","),
+            b(self.idle_trim),
+            self.sysinternals_dir,
         )
     }
 

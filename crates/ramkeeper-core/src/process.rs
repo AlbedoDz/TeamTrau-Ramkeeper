@@ -49,7 +49,7 @@ fn exe_name(entry: &PROCESSENTRY32W) -> String {
 }
 
 /// (pid, image name) of every running process.
-fn processes() -> Result<Vec<(u32, String)>, Error> {
+pub(crate) fn processes() -> Result<Vec<(u32, String)>, Error> {
     // SAFETY: no pointer arguments.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
@@ -77,6 +77,20 @@ fn processes() -> Result<Vec<(u32, String)>, Error> {
 pub fn running_names() -> Result<Vec<String>, Error> {
     let set: BTreeSet<String> = processes()?.into_iter().filter_map(|(_, n)| normalize(&n)).collect();
     Ok(set.into_iter().collect())
+}
+
+/// Empties the working set of one process. Err carries the Win32 error code.
+pub(crate) fn trim_one(pid: u32) -> Result<(), u32> {
+    // SAFETY: plain OpenProcess; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid) };
+    if h.is_null() {
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: `h` is a live process handle with the required access.
+    let ok = unsafe { K32EmptyWorkingSet(h) } != 0;
+    let code = unsafe { GetLastError() };
+    unsafe { CloseHandle(h) };
+    if ok { Ok(()) } else { Err(code) }
 }
 
 /// Trims every process not in `exclusions`. Returns (trimmed, failed); processes that deny

@@ -182,7 +182,7 @@ fn refresh(hwnd: HWND) -> Option<Input> {
     })
 }
 
-fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>) {
+fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>, idle_trim: bool) {
     if !is_elevated() {
         let (icon, tip) = APP.with(|a| (a.borrow().icon, "RAM cleaning needs administrator rights".to_string()));
         notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", "Cleaning needs administrator rights. Restart ramkeeper-tray and accept the UAC prompt.")));
@@ -197,7 +197,7 @@ fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<Str
     }
     let target = hwnd as usize;
     std::thread::spawn(move || {
-        let options = CleanOptions { areas, allow_freeze_prone: allow_freeze, exclusions: Exclusions::new(exclusions) };
+        let options = CleanOptions { areas, allow_freeze_prone: allow_freeze, exclusions: Exclusions::new(exclusions), idle_trim };
         let (ok, gained) = match clean(&options) {
             Ok(r) => (r.outcomes.iter().all(|(_, o)| o.is_ok()), r.gained()),
             Err(_) => (false, 0),
@@ -209,7 +209,7 @@ fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<Str
 
 fn tick(hwnd: HWND) {
     let Some(input) = refresh(hwnd) else { return };
-    let (decision, allow, exclusions, busy) = APP.with(|a| {
+    let (decision, allow, exclusions, busy, idle) = APP.with(|a| {
         let app = a.borrow();
         let policy = app.settings.policy();
         (
@@ -217,19 +217,20 @@ fn tick(hwnd: HWND) {
             policy.allow_freeze_prone,
             app.settings.exclusions.clone(),
             app.busy,
+            app.settings.idle_trim,
         )
     });
     if let (Some(Decision::Clean(areas)), false) = (decision, busy) {
-        start_clean(hwnd, areas, allow, exclusions);
+        start_clean(hwnd, areas, allow, exclusions, idle);
     }
 }
 
 fn manual_clean(hwnd: HWND) {
-    let (areas, allow, exclusions) = APP.with(|a| {
+    let (areas, allow, exclusions, idle) = APP.with(|a| {
         let app = a.borrow();
-        (app.settings.manual_areas, app.settings.allow_freeze_prone, app.settings.exclusions.clone())
+        (app.settings.manual_areas, app.settings.allow_freeze_prone, app.settings.exclusions.clone(), app.settings.idle_trim)
     });
-    start_clean(hwnd, areas, allow, exclusions);
+    start_clean(hwnd, areas, allow, exclusions, idle);
 }
 
 fn show_menu(hwnd: HWND) {
@@ -324,7 +325,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.percent = None;
                 (app.icon, app.settings.auto_enable)
             });
-            let text = format!("{} - freed {}", if wparam != 0 { "Cleaned" } else { "Cleaned with errors" }, format_bytes(lparam.max(0) as u64));
+            // "Available" includes reusable cache, so this is not memory freed from programs and not a speed-up.
+            let text = format!(
+                "{} - available memory +{} (mostly reusable cache)",
+                if wparam != 0 { "Cleaned" } else { "Cleaned with errors" },
+                format_bytes(lparam.max(0) as u64)
+            );
             // Keep the real tooltip (fresh numbers), not a placeholder, while the balloon is shown.
             let tip = match snapshot() {
                 Ok(s) => tooltip(s.physical.percent(), s.physical.available, s.lists.map(|l| l.standby_total), auto),
