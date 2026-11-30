@@ -430,7 +430,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ramkeeper-sysint-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(CLOCKRES.exe), b"MZ not a real program").unwrap();
-        assert_eq!(run(&CLOCKRES, &dir), Err(Refusal::NotSigned));
+        // An elevated test runner (e.g. a CI job) trips the writable-folder guard before the signature
+        // check; both are refusals, so the expected one depends on who runs the test.
+        let expected = if crate::privilege::is_elevated() { Refusal::UnsafeFolderWhenElevated } else { Refusal::NotSigned };
+        assert_eq!(run(&CLOCKRES, &dir), Err(expected));
+        // The signature check itself, independent of elevation.
+        assert_eq!(signer_of(&dir.join(CLOCKRES.exe)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
