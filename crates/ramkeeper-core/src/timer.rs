@@ -5,7 +5,6 @@
 //! one process's request (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`). The flag is
 //! per process, not persistent, and reversible, so the tray re-applies it periodically.
 
-use std::path::Path;
 use std::process::{Command, Stdio};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -30,9 +29,9 @@ impl Resolution {
         f64::from(self.current) / 10_000.0
     }
 
-    /// True when something raised the resolution well above the default.
+    /// True when some program made the timer finer than the system default (more than 5% below it).
     pub fn is_raised(self) -> bool {
-        self.current > 0 && u64::from(self.current) * 2 <= u64::from(self.coarsest)
+        self.current > 0 && u64::from(self.current) * 100 < u64::from(self.coarsest) * 95
     }
 }
 
@@ -123,23 +122,43 @@ pub fn parse_energy(xml: &str) -> Vec<Request> {
     out
 }
 
+/// Names (normalised) that were in `old` but are not in `new`: the programs whose flag must be undone.
+pub fn removed_names(old: &[String], new: &[String]) -> Vec<String> {
+    let keep: Vec<String> = new.iter().filter_map(|n| process::normalize(n)).collect();
+    old.iter().filter_map(|n| process::normalize(n)).filter(|n| !keep.contains(n)).collect()
+}
+
+/// Undoes the flag on every running process with one of these names. Returns how many were restored.
+pub fn revert(names: &[String]) -> usize {
+    let set = Exclusions::new(names);
+    apply(&set, false).map_or(0, |list| list.iter().filter(|a| a.result.is_ok()).count())
+}
+
+/// A fresh, empty, unpredictably named directory for the trace. `powercfg` runs elevated, so the
+/// report must not be written to a path an ordinary program can guess and redirect: the directory is
+/// created with `create_dir` (which fails if the name exists, so it cannot be pre-planted) under
+/// ProgramData, whose subfolders ordinary programs cannot modify.
+fn private_trace_dir() -> Result<std::path::PathBuf, String> {
+    let base = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ramkeeper");
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = base.join(format!("trace-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 /// Runs a short `powercfg /energy` trace (needs an elevated process, about 20 s) and parses it.
-pub fn detect(work_dir: &Path) -> Result<Vec<Request>, String> {
-    std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
-    let file = work_dir.join(format!("energy-{}.xml", std::process::id()));
-    let status = Command::new("powercfg")
-        .args(["/energy", "/duration", "15", "/xml", "/output"])
-        .arg(&file)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| e.to_string())?;
+pub fn detect() -> Result<Vec<Request>, String> {
+    let dir = private_trace_dir()?;
+    let file = dir.join("energy.xml");
+    let status = Command::new("powercfg").args(["/energy", "/duration", "15", "/xml", "/output"]).arg(&file).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let text = std::fs::read(&file).map(|b| String::from_utf8_lossy(&b).into_owned());
-    let _ = std::fs::remove_file(&file);
-    match text {
-        Ok(t) => Ok(parse_energy(&t)),
-        Err(_) if !status.success() => Err("powercfg /energy failed (it needs an elevated terminal)".into()),
-        Err(e) => Err(e.to_string()),
+    let _ = std::fs::remove_dir_all(&dir);
+    match (status, text) {
+        (_, Ok(t)) => Ok(parse_energy(&t)),
+        (Ok(s), Err(_)) if !s.success() => Err("powercfg /energy failed (it needs an elevated terminal)".into()),
+        (Err(e), _) => Err(e.to_string()),
+        (_, Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -178,11 +197,34 @@ mod tests {
     }
 
     #[test]
+    fn removed_names_are_the_ones_whose_flag_must_be_undone() {
+        let old: Vec<String> = ["Lark", "surfshark.exe", "warp"].iter().map(|s| s.to_string()).collect();
+        let new: Vec<String> = ["lark", "WARP.exe"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(removed_names(&old, &new), vec!["surfshark".to_string()]);
+        assert!(removed_names(&old, &old).is_empty());
+        assert_eq!(removed_names(&old, &[]), vec!["lark".to_string(), "surfshark".to_string(), "warp".to_string()]);
+        assert!(removed_names(&[], &new).is_empty());
+    }
+
+    #[test]
+    fn trace_directories_are_private_unique_and_cannot_be_pre_planted() {
+        let a = private_trace_dir().unwrap();
+        let b = private_trace_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(std::fs::create_dir(&a).is_err(), "an existing name is never reused");
+        assert!(a.parent().unwrap().ends_with("ramkeeper"));
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+    }
+
+    #[test]
     fn raised_resolution_is_detected() {
         let normal = Resolution { coarsest: 156_250, finest: 5_000, current: 156_250 };
         let raised = Resolution { coarsest: 156_250, finest: 5_000, current: 10_000 };
+        let slightly = Resolution { coarsest: 156_250, finest: 5_000, current: 100_000 }; // 10 ms, e.g. Remote Desktop
         assert!(!normal.is_raised());
         assert!(raised.is_raised());
+        assert!(slightly.is_raised(), "10 ms is not the 15.6 ms default");
         assert!((raised.current_ms() - 1.0).abs() < 1e-9);
     }
 

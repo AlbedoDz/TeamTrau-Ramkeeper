@@ -46,7 +46,7 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
 - **Skip the UAC prompt (optional)**: additionally registers a Task Scheduler task with the highest privileges and no trigger;
   the Run entry then starts that task instead of asking for UAC. Because an elevated task is a privilege-escalation risk if
   the program file can be replaced by an ordinary process, it is **refused unless `ramkeeper-tray.exe` is in a protected folder**
-  (Program Files or Windows), and creating it needs an elevated process. The task XML is written to a new, unpredictably
+  (Program Files, located through Windows rather than environment variables), and creating it needs an elevated process. The task XML is written to a new, unpredictably
   named file that is pinned read-only (no write, delete or rename) and verified before `schtasks` reads it.
   Command line equivalent: `ramkeeper startup --enable [--no-uac] | --disable | --status`.
   To use it, copy both executables to e.g. `C:\Program Files\ramkeeper\`, start the tray from there elevated, open Settings, Startup.
@@ -73,6 +73,15 @@ Run `ramkeeper.exe clean` from an elevated terminal. The tray asks for elevation
 - Executables are **not code-signed**; SmartScreen or antivirus may warn. Check the SHA-256 of release files.
 - Sysinternals integration verifies the signature but does not pin the publisher name.
 - English and Vietnamese for the tray and settings window and for `help`; other command output (tables of numbers) is English only. No hotkey.
+- **Run it from a protected folder when you can** (for example `C:\Program Files\ramkeeper\`). The executables import
+  `wintrust.dll` (CLI) and `bcryptprimitives.dll`, `comctl32.dll` (tray), which Windows looks for in the program's own folder
+  first, and the GNU linker cannot set the "load only from System32" flag that Mem Reduct's MSVC build sets. In a folder ordinary
+  programs can write to, an elevated copy could therefore load a planted DLL.
+- `diag` refuses to run the Sysinternals tools when the process is elevated and the tools' folder is writable by ordinary
+  programs (same planted-DLL risk); run it in a normal terminal or keep the tools under Program Files.
+- No state is left behind: the timer flags the tray set are undone when it exits and when a program is removed from the list
+  (the CLI's `timer --apply` is explicit and is undone with `timer --revert`). The only persistent items are the settings file
+  and its `.bak`, the Run entry and the optional task, all removable from the Startup tab or with `ramkeeper startup --disable`.
 - The elevated task was verified end to end (created from a protected folder, highest privileges, no trigger, removed again).
   The real sign-in sequence (Run entry starts the task) was not exercised across a log-off.
 

@@ -24,6 +24,14 @@ use windows_sys::Win32::Security::WinTrust::{
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// `WTD_CACHE_ONLY_URL_RETRIEVAL`: do not fetch certificates or revocation data from the network.
+const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x1000;
+
+/// May a tool from `dir` be started by a process that is (or is not) elevated?
+/// Pure so the rule is testable: elevated callers need a folder ordinary programs cannot write to.
+pub fn folder_allowed(elevated: bool, folder_is_protected: bool) -> bool {
+    !elevated || folder_is_protected
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tool {
@@ -47,6 +55,9 @@ pub const LISTDLLS_UNSIGNED: Tool = Tool { exe: "Listdlls64.exe", eula_key: "Lis
 pub enum Refusal {
     NotFound,
     NotSigned,
+    /// Running elevated from a folder that ordinary programs can write to would let a planted DLL
+    /// next to the signed tool run with administrator rights.
+    UnsafeFolderWhenElevated,
     EulaNotAccepted,
     Failed(String),
     TimedOut,
@@ -57,6 +68,10 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::NotFound => write!(f, "not found in the Sysinternals folder"),
             Refusal::NotSigned => write!(f, "refused: no valid Authenticode signature"),
+            Refusal::UnsafeFolderWhenElevated => write!(
+                f,
+                "refused: running as administrator from a folder ordinary programs can write to (a planted DLL would run elevated); run `diag` in a normal terminal, or move the tools under Program Files"
+            ),
             Refusal::EulaNotAccepted => write!(f, "skipped: run it once by hand and accept its license first"),
             Refusal::Failed(e) => write!(f, "failed to start: {e}"),
             Refusal::TimedOut => write!(f, "timed out"),
@@ -99,6 +114,8 @@ pub fn is_signed(path: &Path) -> bool {
     data.dwUnionChoice = WTD_CHOICE_FILE;
     data.Anonymous.pFile = &mut info;
     data.dwStateAction = WTD_STATEACTION_IGNORE;
+    // Build the certificate chain from the local store only: no network lookups, no stalls offline.
+    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
     // WINTRUST_ACTION_GENERIC_VERIFY_V2
     let mut action = GUID { data1: 0x00AA_C56B, data2: 0xCD44, data3: 0x11D0, data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE] };
     // SAFETY: -1 means "no window"; both pointers reference live local data.
@@ -119,6 +136,9 @@ pub fn run(tool: &Tool, dir: &Path) -> Result<Vec<u8>, Refusal> {
     let exe = dir.join(tool.exe);
     if !exe.is_file() {
         return Err(Refusal::NotFound);
+    }
+    if !folder_allowed(crate::privilege::is_elevated(), crate::startup::path_is_protected(dir)) {
+        return Err(Refusal::UnsafeFolderWhenElevated);
     }
     if !is_signed(&exe) {
         return Err(Refusal::NotSigned);
@@ -337,6 +357,14 @@ mod tests {
         assert_eq!(s.inaccessible, 1);
         assert_eq!(s.modules.len(), 1);
         assert_eq!(s.modules[r"C:\Program Files\X\a.dll"], vec!["foo.exe".to_string(), "bar.exe".to_string()]);
+    }
+
+    #[test]
+    fn elevated_callers_only_run_tools_from_protected_folders() {
+        assert!(folder_allowed(false, false), "a normal terminal may use any folder (the user could run the tool anyway)");
+        assert!(folder_allowed(false, true));
+        assert!(folder_allowed(true, true));
+        assert!(!folder_allowed(true, false), "elevated + user-writable folder is the DLL-planting case");
     }
 
     #[test]

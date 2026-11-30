@@ -8,7 +8,7 @@ mod settings_ui;
 mod strings;
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ramkeeper_core::config::{self, Settings};
 use ramkeeper_core::i18n::Lang;
@@ -44,6 +44,8 @@ struct App {
     icon: HICON,
     busy: bool,
     taskbar_created: u32,
+    /// The "needs administrator rights" balloon is shown once per run, not on every tick.
+    warned_not_elevated: bool,
 }
 
 thread_local! {
@@ -54,6 +56,7 @@ thread_local! {
         icon: core::ptr::null_mut(),
         busy: false,
         taskbar_created: 0,
+        warned_not_elevated: false,
     });
 }
 
@@ -172,32 +175,38 @@ fn lang() -> Lang {
 fn refresh(hwnd: HWND) -> Option<Input> {
     let snap = snapshot().ok()?;
     let percent = snap.physical.percent();
-    APP.with(|a| {
-        let mut app = a.borrow_mut();
-        if app.percent != Some(percent) {
-            let old = app.icon;
-            app.icon = make_icon(percent);
+    // Read what is needed, then talk to the shell *outside* the borrow: Shell_NotifyIconW is a
+    // cross-process call during which Windows may deliver messages to our window procedure.
+    let (changed, lang, auto, since_last_clean) = APP.with(|a| {
+        let app = a.borrow();
+        (app.percent != Some(percent), app.settings.lang(), app.settings.auto_enable, app.last_clean.map(|t| t.elapsed()))
+    });
+    if changed {
+        let icon = make_icon(percent);
+        let tip = strings::tooltip(lang, percent, snap.physical.available, snap.lists.map(|l| l.standby_total), auto);
+        notify(NIM_MODIFY, hwnd, icon, &tip, None);
+        let old = APP.with(|a| {
+            let mut app = a.borrow_mut();
             app.percent = Some(percent);
-            let tip = strings::tooltip(app.settings.lang(), percent, snap.physical.available, snap.lists.map(|l| l.standby_total), app.settings.auto_enable);
-            notify(NIM_MODIFY, hwnd, app.icon, &tip, None);
-            if !old.is_null() {
-                // SAFETY: the previous icon is no longer referenced by the shell after NIM_MODIFY.
-                unsafe { DestroyIcon(old) };
-            }
+            std::mem::replace(&mut app.icon, icon)
+        });
+        if !old.is_null() {
+            // SAFETY: the previous icon is no longer referenced by the shell after NIM_MODIFY.
+            unsafe { DestroyIcon(old) };
         }
-        Some(Input {
-            load_percent: percent,
-            low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0),
-            since_last_clean: app.last_clean.map(|t| t.elapsed()),
-        })
-    })
+    }
+    Some(Input { load_percent: percent, low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0), since_last_clean })
 }
 
 fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>, idle_trim: bool) {
     if !is_elevated() {
-        let t = strings::tr(lang());
-        let icon = APP.with(|a| a.borrow().icon);
-        notify(NIM_MODIFY, hwnd, icon, t.needs_admin_tip, Some(("ramkeeper", t.needs_admin_balloon)));
+        // Say it once; a balloon every tick would be a nuisance while memory stays above the limit.
+        let first_time = APP.with(|a| !std::mem::replace(&mut a.borrow_mut().warned_not_elevated, true));
+        if first_time {
+            let t = strings::tr(lang());
+            let icon = APP.with(|a| a.borrow().icon);
+            notify(NIM_MODIFY, hwnd, icon, t.needs_admin_tip, Some(("ramkeeper", t.needs_admin_balloon)));
+        }
         return;
     }
     let started = APP.with(|a| {
@@ -285,12 +294,23 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-fn apply_saved(s: Settings) {
-    APP.with(|a| {
+/// Makes `s` the settings in effect. Programs that were on the timer list and no longer are get their
+/// flag undone right away (otherwise it would stay on them until they restart).
+fn set_settings(s: Settings) {
+    let removed = APP.with(|a| {
         let mut app = a.borrow_mut();
+        let removed = ramkeeper_core::timer::removed_names(&app.settings.timer_ignore, &s.timer_ignore);
         app.settings = s;
         app.percent = None; // refresh icon tooltip on the next tick
+        removed
     });
+    if !removed.is_empty() {
+        ramkeeper_core::timer::revert(&removed);
+    }
+}
+
+fn apply_saved(s: Settings) {
+    set_settings(s);
 }
 
 /// Opens Settings on what is on disk now (not on what was loaded at start-up, which may be stale).
@@ -298,7 +318,7 @@ fn apply_saved(s: Settings) {
 fn open_settings(hwnd: HWND) {
     match load_settings_checked() {
         (fresh, None) => {
-            APP.with(|a| a.borrow_mut().settings = fresh.clone());
+            set_settings(fresh.clone());
             settings_ui::open(fresh, apply_saved);
         }
         (_, Some(error)) => balloon(hwnd, &strings::settings_unreadable(lang(), &error)),
@@ -308,11 +328,7 @@ fn open_settings(hwnd: HWND) {
 /// Re-reads the file. If it cannot be used, what is in memory is kept (not reset to defaults).
 fn reload_settings(hwnd: HWND) {
     match load_settings_checked() {
-        (fresh, None) => APP.with(|a| {
-            let mut app = a.borrow_mut();
-            app.settings = fresh;
-            app.percent = None;
-        }),
+        (fresh, None) => set_settings(fresh),
         (_, Some(error)) => balloon(hwnd, &strings::settings_unreadable(lang(), &error)),
     }
 }
@@ -398,12 +414,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             _ => {}
         },
-        // SAFETY: remove the icon and end the message loop.
-        WM_DESTROY => unsafe {
+        WM_DESTROY => {
+            // Leave no state behind: the timer flags this tray set on other programs are undone on exit.
+            let names = APP.with(|a| a.borrow().settings.timer_ignore.clone());
+            ramkeeper_core::timer::revert(&names);
             let icon = APP.with(|a| a.borrow().icon);
             notify(NIM_DELETE, hwnd, icon, "", None);
-            PostQuitMessage(0);
-        },
+            // SAFETY: ends the message loop of this thread.
+            unsafe { PostQuitMessage(0) };
+        }
         _ => {
             let created = APP.with(|a| a.borrow().taskbar_created);
             if msg == created && created != 0 {
@@ -431,10 +450,28 @@ fn relaunch_elevated() -> bool {
 fn start_elevated() -> bool {
     if let Ok(exe) = std::env::current_exe() {
         if task_possible() && startup::task_points_to(startup::TASK_NAME, &exe) && startup::task_run(startup::TASK_NAME) {
-            return true;
+            // `schtasks /Run` only queues the task. Wait until the elevated tray really shows up and,
+            // if it does not, fall back to the UAC prompt instead of silently leaving no tray at all.
+            if wait_for_other_instance(Duration::from_secs(8)) {
+                return true;
+            }
         }
     }
     relaunch_elevated()
+}
+
+/// True once another `ramkeeper-tray` process exists (polling, up to `timeout`).
+fn wait_for_other_instance(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ramkeeper_core::process::other_instances("ramkeeper-tray", std::process::id()) > 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The elevated task can only exist when the program is in a protected folder; skip the schtasks
@@ -446,8 +483,16 @@ fn task_possible() -> bool {
 fn main() {
     // `--minimized` is accepted (the Run entry passes it): the tray has no main window, so it always starts minimized.
     let no_elevate = std::env::args().any(|a| a == "--no-elevate");
-    if !is_elevated() && !no_elevate && start_elevated() {
-        return;
+    let test_copy = std::env::var_os("RAMKEEPER_INSTANCE").is_some();
+    if !is_elevated() {
+        // A second manual launch must not raise a UAC prompt just to find out that a tray already runs.
+        // (Only for a non-elevated starter: the elevated copy it launches must not be turned away by it.)
+        if !test_copy && ramkeeper_core::process::other_instances("ramkeeper-tray", std::process::id()) > 0 {
+            return;
+        }
+        if !no_elevate && start_elevated() {
+            return;
+        }
     }
 
     // Single instance (per session). A same-session process could squat the name, which only stops us from starting.
@@ -500,6 +545,12 @@ fn main() {
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("ramkeeper").as_ptr(), 0, 0, 0, 0, 0, core::ptr::null_mut(), core::ptr::null_mut(), hinst, core::ptr::null());
         if hwnd.is_null() {
             return;
+        }
+        // An elevated window ignores messages from the (non-elevated) Explorer unless told otherwise;
+        // without this it would never hear "TaskbarCreated" and its icon would vanish after Explorer restarts.
+        let created = APP.with(|a| a.borrow().taskbar_created);
+        if created != 0 {
+            ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, core::ptr::null_mut());
         }
         let icon = make_icon(0);
         APP.with(|a| a.borrow_mut().icon = icon);

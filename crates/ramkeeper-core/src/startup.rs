@@ -8,14 +8,16 @@
 //!    trigger. The Run key's launcher starts it (`schtasks /Run`), so the tray comes up elevated
 //!    without a prompt. A task that runs elevated is a privilege-escalation risk if the program
 //!    file can be replaced by an ordinary process, so it is only created when the file lives under
-//!    Program Files or Windows (folders ordinary users cannot write), and the XML is written through
-//!    an exclusive, unpredictable file so nobody can swap it between writing and registering.
+//!    Program Files (a folder ordinary users cannot write; located through Windows, not through
+//!    environment variables), and the XML is written through an exclusive, unpredictable file so
+//!    nobody can swap it between writing and registering.
 
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
@@ -93,13 +95,32 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
 }
 
-/// Folders ordinary users cannot write to by default.
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut raw: *mut u16 = core::ptr::null_mut();
+    // SAFETY: on success `raw` receives a NUL terminated string that we free with CoTaskMemFree.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, core::ptr::null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` points at a NUL terminated UTF-16 string.
+    let path = unsafe {
+        let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+        String::from_utf16_lossy(core::slice::from_raw_parts(raw, len))
+    };
+    unsafe { CoTaskMemFree(raw.cast()) };
+    Some(PathBuf::from(path))
+}
+
+/// The Program Files folders, as Windows reports them (not from environment variables, which the
+/// parent of an elevated process could have set). They are not writable by ordinary users by default.
+/// The Windows folder is deliberately not included: it contains writable places such as `Temp`.
 pub fn protected_roots() -> Vec<PathBuf> {
-    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .collect()
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86};
+    let mut roots: Vec<PathBuf> = [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesX64].into_iter().filter_map(known_folder).collect();
+    roots.dedup();
+    roots
 }
 
 /// Pure check: is `exe` inside one of `roots`, compared case-insensitively by path component?
@@ -112,9 +133,14 @@ pub fn is_under_any(exe: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
+/// True when the (symlink-resolved) path sits inside a protected folder. Fails closed.
+pub fn path_is_protected(path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|real| is_under_any(&strip_verbatim(&real), &protected_roots()))
+}
+
 /// True when the (symlink-resolved) program file sits in a protected folder.
 pub fn exe_is_protected(exe: &Path) -> bool {
-    std::fs::canonicalize(exe).is_ok_and(|real| is_under_any(&strip_verbatim(&real), &protected_roots()))
+    path_is_protected(exe)
 }
 
 // ------------------------------------------------------------------ task
@@ -147,8 +173,45 @@ pub fn task_xml(exe: &Path, user: &str, description: &str) -> String {
     )
 }
 
+/// Longest we wait for Task Scheduler before giving up (the tray's window thread may be waiting on us).
+const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs `schtasks.exe` with a time limit. `None` when it cannot start or does not finish in time.
 fn schtasks(args: &[&str]) -> Option<std::process::Output> {
-    Command::new("schtasks.exe").args(args).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output().ok()
+    use std::io::Read;
+    let mut child = Command::new("schtasks.exe")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let (mut out, mut err) = (child.stdout.take()?, child.stderr.take()?);
+    let read_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + SCHTASKS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => return None,
+        }
+    };
+    Some(std::process::Output { status, stdout: read_out.join().ok()?, stderr: read_err.join().ok()? })
 }
 
 pub fn task_exists(name: &str) -> bool {
@@ -326,6 +389,34 @@ mod tests {
         assert!(!is_under_any(Path::new(r"E:\antigravity\ramkeeper\x.exe"), &roots));
         assert!(!is_under_any(Path::new(r"C:\Users\me\AppData\x.exe"), &roots));
         assert!(!is_under_any(Path::new(r"C:\x.exe"), &[]));
+    }
+
+    #[test]
+    fn protected_roots_come_from_windows_and_exclude_the_windows_folder() {
+        let roots = protected_roots();
+        assert!(!roots.is_empty(), "Program Files must be found");
+        for r in &roots {
+            let name = r.to_string_lossy().to_ascii_lowercase();
+            assert!(name.contains("program files"), "{name}");
+        }
+        // a user-writable folder under Windows must never count as protected
+        assert!(!is_under_any(Path::new(r"C:\Windows\Temp\evil.exe"), &roots));
+    }
+
+    #[test]
+    fn faking_the_environment_does_not_change_the_roots() {
+        let before = protected_roots();
+        // SAFETY: single-threaded manipulation of this process's own environment in a test.
+        unsafe { std::env::set_var("ProgramFiles", r"C:\Users\evil") };
+        let after = protected_roots();
+        assert_eq!(before, after);
+        assert!(!is_under_any(Path::new(r"C:\Users\evil\x.exe"), &after));
+    }
+
+    #[test]
+    fn schtasks_runs_with_a_time_limit_and_returns_output() {
+        let out = schtasks(&["/Query", "/TN", "ramkeeper-definitely-not-a-task"]).expect("schtasks starts and finishes");
+        assert!(!out.status.success(), "an unknown task is reported as an error");
     }
 
     #[test]

@@ -73,6 +73,12 @@ pub(crate) fn processes() -> Result<Vec<(u32, String)>, Error> {
     Ok(list)
 }
 
+/// How many processes other than `own_pid` run an image called `name` (with or without ".exe").
+pub fn other_instances(name: &str, own_pid: u32) -> usize {
+    let Some(wanted) = normalize(name) else { return 0 };
+    processes().map_or(0, |list| list.iter().filter(|(pid, n)| *pid != own_pid && normalize(n).as_deref() == Some(wanted.as_str())).count())
+}
+
 /// Normalised, de-duplicated names of the running processes.
 pub fn running_names() -> Result<Vec<String>, Error> {
     let set: BTreeSet<String> = processes()?.into_iter().filter_map(|(_, n)| normalize(&n)).collect();
@@ -135,6 +141,19 @@ mod tests {
         assert!(!ex.contains("notepad.exe"));
         assert!(!Exclusions::default().contains("steam"));
         assert!(Exclusions::default().is_empty());
+    }
+
+    #[test]
+    fn other_instances_ignores_the_caller_itself() {
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_str().unwrap();
+        let own = std::process::id();
+        // Other test binaries of the same crate may run at the same time, so only the exclusion is exact.
+        let with_self_excluded = other_instances(name, own);
+        let nobody_excluded = other_instances(name, 0);
+        assert_eq!(nobody_excluded, with_self_excluded + 1, "this process is counted exactly when it is not excluded");
+        assert_eq!(other_instances("definitely-not-running-xyz", own), 0);
+        assert_eq!(other_instances("", own), 0);
     }
 
     #[test]

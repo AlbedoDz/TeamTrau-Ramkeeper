@@ -1,5 +1,30 @@
 //! ramkeeper command line front end.
 
+// Output that survives a closed pipe (`ramkeeper auto | Select -First 1`): the standard `println!`
+// panics on a broken pipe, which with `panic = "abort"` kills the process. These versions stop the
+// program quietly when the reader has gone away and ignore any other output error.
+macro_rules! emit {
+    ($stream:expr, $($arg:tt)*) => {{
+        use std::io::Write;
+        if let Err(e) = write!($stream, $($arg)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+        }
+    }};
+}
+macro_rules! println {
+    () => { emit!(std::io::stdout(), "\n") };
+    ($($arg:tt)*) => {{ emit!(std::io::stdout(), "{}\n", format_args!($($arg)*)) }};
+}
+macro_rules! print {
+    ($($arg:tt)*) => { emit!(std::io::stdout(), $($arg)*) };
+}
+macro_rules! eprintln {
+    () => { emit!(std::io::stderr(), "\n") };
+    ($($arg:tt)*) => {{ emit!(std::io::stderr(), "{}\n", format_args!($($arg)*)) }};
+}
+
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -312,8 +337,7 @@ fn run_timer(args: &[String]) -> Result<bool, String> {
     show_resolution("system timer resolution");
     if args.iter().any(|a| a == "--detect") {
         println!("\nwatching which programs request a fine timer (about 20 s, needs an elevated terminal)...");
-        let dir = config::default_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("APPDATA is not set")?;
-        let requests = timer::detect(&dir)?;
+        let requests = timer::detect()?;
         if requests.is_empty() {
             println!("no outstanding timer requests found.");
         }
