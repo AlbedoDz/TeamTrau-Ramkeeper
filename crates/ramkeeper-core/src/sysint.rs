@@ -2,14 +2,17 @@
 //!
 //! Safety rules, all enforced before a tool is run:
 //! * only three fixed tools with fixed, read-only argument lists are ever started;
-//! * the file must carry a valid Authenticode signature (`WinVerifyTrust`, no network);
+//! * the file must carry a valid Authenticode signature (`WinVerifyTrust`, no network) **and** the
+//!   signer must be Microsoft Corporation (the publisher is pinned, so a different, validly signed
+//!   program dropped into the folder is refused too);
 //! * the EULA must already have been accepted by the user (registry flag); we never pass
 //!   `-accepteula` on anyone's behalf;
 //! * a timeout kills a tool that runs too long.
 //!
-//! Limitation: the signature is verified, the publisher name is not pinned, so this does not
-//! defend against a different, validly signed program placed in the folder by a local attacker.
+//! Limitation: the check is on the file as it is when started; a program that is swapped between the
+//! check and the start (a race) is only prevented by the folder rules (`startup::path_is_protected`).
 
+use crate::wide;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -19,9 +22,19 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Security::WinTrust::{
-    WinVerifyTrust, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_IGNORE, WTD_UI_NONE,
+    WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_DATA,
+    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
+use windows_sys::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+/// The signer of every Sysinternals tool (the leaf certificate's display name).
+pub const PUBLISHER: &str = "Microsoft Corporation";
+
+/// Pure: is this signer the pinned publisher? Exact match (ignoring case), not "contains".
+pub fn publisher_allowed(signer: &str) -> bool {
+    signer.trim().eq_ignore_ascii_case(PUBLISHER)
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `WTD_CACHE_ONLY_URL_RETRIEVAL`: do not fetch certificates or revocation data from the network.
@@ -55,6 +68,8 @@ pub const LISTDLLS_UNSIGNED: Tool = Tool { exe: "Listdlls64.exe", eula_key: "Lis
 pub enum Refusal {
     NotFound,
     NotSigned,
+    /// Validly signed, but not by the publisher these tools come from.
+    WrongPublisher(String),
     /// Running elevated from a folder that ordinary programs can write to would let a planted DLL
     /// next to the signed tool run with administrator rights.
     UnsafeFolderWhenElevated,
@@ -68,6 +83,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::NotFound => write!(f, "not found in the Sysinternals folder"),
             Refusal::NotSigned => write!(f, "refused: no valid Authenticode signature"),
+            Refusal::WrongPublisher(who) => write!(f, "refused: signed by \"{who}\", not by {PUBLISHER}"),
             Refusal::UnsafeFolderWhenElevated => write!(
                 f,
                 "refused: running as administrator from a folder ordinary programs can write to (a planted DLL would run elevated); run `diag` in a normal terminal, or move the tools under Program Files"
@@ -93,12 +109,9 @@ pub fn locate(configured: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|d| d.is_dir())
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-/// True if the file has a valid Authenticode signature (no revocation lookup, no UI).
-pub fn is_signed(path: &Path) -> bool {
+/// The display name of the signer of `path` (e.g. "Microsoft Corporation"), but only if the signature is
+/// valid: no revocation lookup, no network, no UI. None when unsigned, invalid or unreadable.
+pub fn signer_of(path: &Path) -> Option<String> {
     let file = wide(&path.to_string_lossy());
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -113,13 +126,41 @@ pub fn is_signed(path: &Path) -> bool {
     data.fdwRevocationChecks = WTD_REVOKE_NONE;
     data.dwUnionChoice = WTD_CHOICE_FILE;
     data.Anonymous.pFile = &mut info;
-    data.dwStateAction = WTD_STATEACTION_IGNORE;
+    data.dwStateAction = WTD_STATEACTION_VERIFY; // keeps the state so the signer can be read; closed below
     // Build the certificate chain from the local store only: no network lookups, no stalls offline.
     data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
     // WINTRUST_ACTION_GENERIC_VERIFY_V2
     let mut action = GUID { data1: 0x00AA_C56B, data2: 0xCD44, data3: 0x11D0, data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE] };
-    // SAFETY: -1 means "no window"; both pointers reference live local data.
-    unsafe { WinVerifyTrust(-1isize as _, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) == 0 }
+    let window = -1isize as _; // "no window"
+    // SAFETY: both pointers reference live local data.
+    let valid = unsafe { WinVerifyTrust(window, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) } == 0;
+    let name = if valid {
+        // SAFETY: the state handle is valid until the CLOSE call below; the helpers return pointers into it
+        // (or null), which are only read before that call.
+        unsafe {
+            let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+            let signer = if provider.is_null() { core::ptr::null_mut() } else { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
+            let cert = if signer.is_null() { core::ptr::null_mut() } else { WTHelperGetProvCertFromChain(signer, 0) };
+            if cert.is_null() || (*cert).pCert.is_null() {
+                None
+            } else {
+                let mut buf = [0u16; 256];
+                let n = CertGetNameStringW((*cert).pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, core::ptr::null(), buf.as_mut_ptr(), buf.len() as u32);
+                (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+            }
+        }
+    } else {
+        None
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: releases the state allocated by the VERIFY call above, once.
+    unsafe { WinVerifyTrust(window, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
+    name
+}
+
+/// True if the file has a valid Authenticode signature.
+pub fn is_signed(path: &Path) -> bool {
+    signer_of(path).is_some()
 }
 
 pub fn eula_accepted(key: &str) -> bool {
@@ -140,8 +181,10 @@ pub fn run(tool: &Tool, dir: &Path) -> Result<Vec<u8>, Refusal> {
     if !folder_allowed(crate::privilege::is_elevated(), crate::startup::path_is_protected(dir)) {
         return Err(Refusal::UnsafeFolderWhenElevated);
     }
-    if !is_signed(&exe) {
-        return Err(Refusal::NotSigned);
+    match signer_of(&exe) {
+        None => return Err(Refusal::NotSigned),
+        Some(who) if !publisher_allowed(&who) => return Err(Refusal::WrongPublisher(who)),
+        Some(_) => {}
     }
     if !eula_accepted(tool.eula_key) {
         return Err(Refusal::EulaNotAccepted);
@@ -368,6 +411,15 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_publisher_is_accepted() {
+        assert!(publisher_allowed("Microsoft Corporation"));
+        assert!(publisher_allowed(" microsoft corporation "));
+        for no in ["", "Microsoft", "Microsoft Corporation Ltd", "Not Microsoft Corporation", "Sysinternals", "Microsoft Corporation evil"] {
+            assert!(!publisher_allowed(no), "{no:?}");
+        }
+    }
+
+    #[test]
     fn missing_tool_is_reported_not_run() {
         let dir = std::env::temp_dir();
         assert_eq!(run(&CLOCKRES, &dir), Err(Refusal::NotFound));
@@ -390,6 +442,8 @@ mod tests {
         let tool = dir.join(CLOCKRES.exe);
         if tool.is_file() {
             assert!(is_signed(&tool), "{} should carry a valid signature", tool.display());
+            let who = signer_of(&tool).unwrap();
+            assert!(publisher_allowed(&who), "unexpected signer {who:?}");
         }
     }
 }

@@ -63,9 +63,12 @@ pub(crate) fn processes() -> Result<Vec<(u32, String)>, Error> {
     while more {
         list.push((entry.th32ProcessID, exe_name(&entry)));
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: `snap` is a live snapshot handle and `entry` has its dwSize set.
         more = unsafe { Process32NextW(snap, &mut entry) } != 0;
     }
+    // SAFETY: reads the calling thread's last error, set by the final Process32NextW.
     let last = unsafe { GetLastError() };
+    // SAFETY: `snap` is our own handle and is closed exactly once.
     unsafe { CloseHandle(snap) };
     if last != ERROR_NO_MORE_FILES {
         return Err(Error::Win32 { operation: "Process32NextW", code: last });

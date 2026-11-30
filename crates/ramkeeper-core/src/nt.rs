@@ -65,21 +65,12 @@ struct CombineInformationEx {
     flags: u32,
 }
 
-#[repr(C)]
-struct OsVersionInfoW {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform: u32,
-    csd: [u16; 128],
-}
-
 #[link(name = "ntdll")]
+// SAFETY (all declarations below): ntdll exports these with the stated signatures; each call site
+// passes pointers to correctly sized, live buffers (see the SAFETY note at the call).
 unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn NtSetSystemInformation(class: u32, info: *mut c_void, len: u32) -> i32;
-    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
     fn NtQueryTimerResolution(maximum: *mut u32, minimum: *mut u32, current: *mut u32) -> i32;
 }
 
@@ -98,12 +89,6 @@ fn check(status: i32, operation: &'static str) -> Result<(), Error> {
     } else {
         Err(Error::Nt { operation, status: status as u32 })
     }
-}
-
-pub fn os_build() -> (u32, u32, u32) {
-    let mut v = OsVersionInfoW { size: size_of::<OsVersionInfoW>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
-    // SAFETY: `v` is a correctly sized, writable RTL_OSVERSIONINFOW.
-    if unsafe { RtlGetVersion(&mut v) } >= 0 { (v.major, v.minor, v.build) } else { (0, 0, 0) }
 }
 
 pub fn query_lists() -> Result<RawMemoryLists, Error> {

@@ -35,6 +35,10 @@ pub struct Settings {
     pub timer_ignore: Vec<String>,
     /// "auto" (follow Windows), "en" or "vi".
     pub language: String,
+    /// Show a balloon after a cleaning you started yourself ("Clean now").
+    pub notify_manual: bool,
+    /// Show a balloon after an automatic cleaning (still limited to one per 10 minutes).
+    pub notify_auto: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +57,8 @@ impl Default for Settings {
             sysinternals_dir: String::new(),
             timer_ignore: Vec::new(),
             language: "auto".to_string(),
+            notify_manual: true,
+            notify_auto: false,
         }
     }
 }
@@ -110,6 +116,8 @@ impl Settings {
         self.auto_areas = Areas(get_num(m, "AutoMask", self.auto_areas.0, 0, 0xFF));
         self.manual_areas = Areas(get_num(m, "ReductMask2", self.manual_areas.0, 0, 0xFF));
         self.idle_trim = get_bool(m, "IdleTrim", self.idle_trim);
+        self.notify_manual = get_bool(m, "NotifyManual", self.notify_manual);
+        self.notify_auto = get_bool(m, "NotifyAuto", self.notify_auto);
         if let Some(v) = m.get("exclusions") {
             self.exclusions = v.split(',').filter_map(crate::process::normalize).collect();
         }
@@ -169,6 +177,8 @@ impl Settings {
         s.language = self.language.clone();
         s.timer_ignore = self.timer_ignore.clone();
         s.sysinternals_dir = self.sysinternals_dir.clone();
+        s.notify_manual = self.notify_manual;
+        s.notify_auto = self.notify_auto;
         let mut protected = self.exclusions.clone();
         for name in &rec.exclusions {
             if !protected.contains(name) {
@@ -184,7 +194,7 @@ impl Settings {
         format!(
             "[{SECTION}]\r\nAutoreductEnable={}\r\nAutoreductValue={}\r\nAutoreductIntervalEnable={}\r\n\
              AutoreductIntervalValue={}\r\nAutoMask={}\r\nReductMask2={}\r\nIsAllowStandbyListCleanup={}\r\n\
-             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\nTimerIgnore={}\r\nLanguage={}\r\n",
+             LowStandbyMiB={}\r\nExclusions={}\r\nIdleTrim={}\r\nSysinternalsDir={}\r\nTimerIgnore={}\r\nLanguage={}\r\nNotifyManual={}\r\nNotifyAuto={}\r\n",
             b(self.auto_enable),
             self.load_percent,
             b(self.interval_enable),
@@ -198,6 +208,8 @@ impl Settings {
             self.sysinternals_dir,
             self.timer_ignore.join(","),
             self.language,
+            b(self.notify_manual),
+            b(self.notify_auto),
         )
     }
 
@@ -311,6 +323,11 @@ pub fn save_atomic(path: &Path, settings: &Settings) -> std::io::Result<()> {
     let content = settings.to_ini();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        // The settings folder belongs to the user, so an elevated process must not be steered by a
+        // junction put there: it would write the file (and its .bak) wherever the junction points.
+        if crate::privilege::is_elevated() && crate::fsguard::is_reparse_point(dir) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the settings folder is a link; refusing to write through it as administrator"));
+        }
     }
     if std::fs::read(path).is_ok_and(|b| b == content.as_bytes()) {
         return Ok(());
@@ -382,6 +399,18 @@ mod tests {
         assert_eq!(Settings::from_ini(&s.to_ini()).language, "vi");
         assert_eq!(s.lang(), crate::i18n::Lang::Vi);
         assert_eq!(Settings { language: "en".into(), ..Default::default() }.lang(), crate::i18n::Lang::En);
+    }
+
+    #[test]
+    fn notifications_default_to_manual_only_and_round_trip() {
+        let d = Settings::default();
+        assert!(d.notify_manual && !d.notify_auto, "automatic cleanings are silent unless asked for");
+        let s = Settings { notify_manual: false, notify_auto: true, ..Default::default() };
+        let back = Settings::from_ini(&s.to_ini());
+        assert!(!back.notify_manual && back.notify_auto);
+        // an older settings file without the keys keeps the defaults
+        let old = Settings::from_ini("[ramkeeper]\nAutoreductEnable=true\n");
+        assert!(old.notify_manual && !old.notify_auto);
     }
 
     #[test]
@@ -510,6 +539,8 @@ mod tests {
             sysinternals_dir: r"D:\tools".into(),
             exclusions: vec!["mygame".into(), "steam".into()],
             load_percent: 70,
+            notify_manual: false,
+            notify_auto: true,
             ..Default::default()
         };
         let rec = Settings { load_percent: 90, low_standby_mib: 896, exclusions: vec!["steam".into(), "parsecd".into()], ..Default::default() };
@@ -518,6 +549,7 @@ mod tests {
         assert_eq!(merged.language, "vi");
         assert_eq!(merged.timer_ignore, vec!["lark".to_string()]);
         assert_eq!(merged.sysinternals_dir, r"D:\tools");
+        assert!(!merged.notify_manual && merged.notify_auto, "the user's notification choices are not a recommendation's to change");
         assert_eq!(merged.exclusions, vec!["mygame".to_string(), "steam".to_string(), "parsecd".to_string()], "user's list first, no duplicates");
     }
 

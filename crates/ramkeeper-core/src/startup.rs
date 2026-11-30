@@ -12,6 +12,7 @@
 //!    environment variables), and the XML is written through an exclusive, unpredictable file so
 //!    nobody can swap it between writing and registering.
 
+use crate::wide;
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
@@ -31,10 +32,6 @@ pub const TASK_NAME: &str = "ramkeeper-tray";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_SHARE_READ: u32 = 1;
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 // ------------------------------------------------------------------ Run key
 
@@ -109,6 +106,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
         let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
         String::from_utf16_lossy(core::slice::from_raw_parts(raw, len))
     };
+    // SAFETY: `raw` came from SHGetKnownFolderPath and is released once, after the copy above.
     unsafe { CoTaskMemFree(raw.cast()) };
     Some(PathBuf::from(path))
 }
@@ -133,12 +131,15 @@ pub fn is_under_any(exe: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-/// True when the (symlink-resolved) path sits inside a protected folder. Fails closed.
+/// True when the (symlink-resolved) path sits inside Program Files **and** its real access-control lists
+/// (file, its folder and every folder above) let only SYSTEM, Administrators and TrustedInstaller change it.
+/// The location alone is not enough: some installers make their own folder writable for every user.
+/// Fails closed.
 pub fn path_is_protected(path: &Path) -> bool {
-    std::fs::canonicalize(path).is_ok_and(|real| is_under_any(&strip_verbatim(&real), &protected_roots()))
+    std::fs::canonicalize(path).is_ok_and(|real| is_under_any(&strip_verbatim(&real), &protected_roots())) && crate::acl::only_trusted_can_modify(path)
 }
 
-/// True when the (symlink-resolved) program file sits in a protected folder.
+/// True when the (symlink-resolved) program file is in a protected folder that ordinary programs cannot modify.
 pub fn exe_is_protected(exe: &Path) -> bool {
     path_is_protected(exe)
 }

@@ -3,9 +3,12 @@
 
 use std::fmt;
 
+pub mod acl;
 pub mod background;
 pub mod config;
+pub mod fsguard;
 pub mod i18n;
+pub mod log;
 pub mod nt;
 pub mod policy;
 pub mod privilege;
@@ -17,6 +20,11 @@ pub mod tune;
 pub mod volume;
 
 use privilege::Privilege;
+
+/// UTF-16 with a terminating NUL, for the wide-character Win32 APIs.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,7 +211,7 @@ impl Report {
     }
 }
 
-fn clean_area(area: Areas, options: &CleanOptions, build: (u32, u32, u32)) -> Result<Detail, Error> {
+fn clean_area(area: Areas, options: &CleanOptions) -> Result<Detail, Error> {
     use nt::ListCommand as C;
     let list = |privilege: Privilege, command: C, what: &'static str| -> Result<Detail, Error> {
         privilege::enable(privilege)?;
@@ -228,12 +236,12 @@ fn clean_area(area: Areas, options: &CleanOptions, build: (u32, u32, u32)) -> Re
         Areas::STANDBY_LOW_PRIORITY => {
             list(Privilege::ProfileSingleProcess, C::PurgeLowPriorityStandbyList, "MemoryPurgeLowPriorityStandbyList")
         }
-        Areas::REGISTRY_CACHE if (build.0, build.1) >= (6, 3) => nt::reconcile_registry().map(|()| Detail::Done),
-        Areas::COMBINE_LISTS if build.0 >= 10 => {
+        Areas::REGISTRY_CACHE => nt::reconcile_registry().map(|()| Detail::Done),
+        Areas::COMBINE_LISTS => {
             privilege::enable(Privilege::ProfileSingleProcess)?;
             nt::combine_physical_memory().map(Detail::CombinedPages)
         }
-        // Unsupported on this Windows version: nothing to do, not an error.
+        // `Areas` is a set of flags; only single areas reach here, so this is a combination nobody asked for.
         _ => Ok(Detail::Done),
     }
 }
@@ -243,12 +251,11 @@ fn clean_area(area: Areas, options: &CleanOptions, build: (u32, u32, u32)) -> Re
 pub fn clean(options: &CleanOptions) -> Result<Report, Error> {
     let before = snapshot()?;
     let areas = options.effective();
-    let build = nt::os_build();
     let outcomes = Areas::ORDER
         .iter()
         .copied()
         .filter(|&a| areas.contains(a))
-        .map(|a| (a, clean_area(a, options, build)))
+        .map(|a| (a, clean_area(a, options)))
         .collect();
     let idle = options.idle_trim.then(|| {
         let policy = background::IdlePolicy::default();
@@ -306,6 +313,37 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    fn usage_snapshot(available: u64) -> Snapshot {
+        Snapshot { physical: Usage { total: 1000, available }, commit: Usage { total: 0, available: 0 }, lists: None, file_cache_used: None }
+    }
+
+    #[test]
+    fn gained_is_never_negative() {
+        let r = Report { before: usage_snapshot(400), after: usage_snapshot(300), outcomes: Vec::new(), idle: None };
+        assert_eq!(r.gained(), 0, "other programs allocated more than was freed");
+        let r = Report { before: usage_snapshot(300), after: usage_snapshot(400), outcomes: Vec::new(), idle: None };
+        assert_eq!(r.gained(), 100);
+    }
+
+    #[test]
+    fn cleaning_nothing_touches_nothing() {
+        let r = clean(&CleanOptions::default()).expect("a snapshot is always possible");
+        assert!(r.outcomes.is_empty());
+        assert!(r.idle.is_none());
+    }
+
+    #[test]
+    fn a_refused_area_is_reported_and_does_not_abort_the_rest() {
+        if privilege::is_elevated() {
+            return; // elevated, it would really clean; the refusal path is what is tested
+        }
+        let options = CleanOptions { areas: Areas(Areas::STANDBY_LOW_PRIORITY.0 | Areas::REGISTRY_CACHE.0), ..Default::default() };
+        let r = clean(&options).expect("the report is still produced");
+        assert_eq!(r.outcomes.len(), 2, "every requested area is attempted");
+        let standby = r.outcomes.iter().find(|(a, _)| *a == Areas::STANDBY_LOW_PRIORITY).expect("attempted");
+        assert!(standby.1.is_err(), "purging a memory list needs a privilege a normal token does not hold");
     }
 
     #[test]

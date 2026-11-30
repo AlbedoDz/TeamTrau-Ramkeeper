@@ -55,7 +55,9 @@ pub fn set_ignore(pid: u32, ignore: bool) -> Result<(), u32> {
     let ok = unsafe {
         SetProcessInformation(h, ProcessPowerThrottling, (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32)
     } != 0;
+    // SAFETY: reads the last error of the call above, on the same thread.
     let code = unsafe { GetLastError() };
+    // SAFETY: closes the handle opened above, once.
     unsafe { CloseHandle(h) };
     if ok { Ok(()) } else { Err(code) }
 }
@@ -140,7 +142,9 @@ pub fn revert(names: &[String]) -> usize {
 /// ProgramData, whose subfolders ordinary programs cannot modify.
 fn private_trace_dir() -> Result<std::path::PathBuf, String> {
     let base = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ramkeeper");
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    if !crate::fsguard::ensure_admin_dir(&base) {
+        return Err(format!("{} is not a private folder (it is a link or belongs to another user)", base.display()));
+    }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = base.join(format!("trace-{}-{nanos}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
