@@ -33,6 +33,22 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
   `tune --apply`, the Optimize button and `import` merge into your settings instead of overwriting them, and the tray
   re-reads the file before changing it so a hand edit is not undone by stale memory.
   Compatible keys can be imported from Mem Reduct with `ramkeeper import`.
+- **Notifications are rationed.** A balloon after a manual clean is on by default; after an automatic clean it is **off**
+  (both are options on the General tab). Automatic balloons are never closer than 10 minutes apart and failures are
+  reported at most once per 10 minutes. If automatic cleaning keeps being triggered, the cooldown doubles each time
+  (up to 30 minutes) and drops back after 10 quiet minutes, so a loop cannot clean every few minutes.
+- **Activity log**: every cleaning appends one line (who started it, which trigger, areas, result, back-off step) to
+  `%ProgramData%\ramkeeper\ramkeeper.log` (capped at 64 KiB). `ramkeeper log [--lines N]` shows it; delete the file to remove it.
+- The tray notices edits to the settings file within about 10 seconds (and while the Settings window is closed), so
+  `tune --apply` or a text editor need no manual Reload.
+- **Elevated writes are guarded.** When the tray runs as administrator it will not write the settings file through a junction/link
+  planted in `%APPDATA%\ramkeeper`, and it only logs into `%ProgramData%\ramkeeper` if that folder and file are owned by an
+  administrator (a folder made by an ordinary program is deleted and recreated; links are removed, never followed). A same-user
+  program that swaps a folder between the check and the write can still win that race: the settings folder is the user's by design.
+- **Sysinternals tools are pinned to their publisher**: besides a valid Authenticode signature the signer must be exactly
+  "Microsoft Corporation", so another validly signed program dropped into the folder is refused.
+- The settings window follows the monitor it is on: moving it to a screen with another scale re-lays the controls out
+  (`WM_DPICHANGED`) and keeps what you have typed.
 - No network code, no auto-updater.
 
 ## Settings window, language and start with Windows
@@ -45,8 +61,10 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
   This needs no administrator rights, but because cleaning needs them Windows shows a UAC prompt at every sign-in.
 - **Skip the UAC prompt (optional)**: additionally registers a Task Scheduler task with the highest privileges and no trigger;
   the Run entry then starts that task instead of asking for UAC. Because an elevated task is a privilege-escalation risk if
-  the program file can be replaced by an ordinary process, it is **refused unless `ramkeeper-tray.exe` is in a protected folder**
-  (Program Files, located through Windows rather than environment variables), and creating it needs an elevated process. The task XML is written to a new, unpredictably
+  the program file can be replaced by an ordinary process, it is **refused unless `ramkeeper-tray.exe` is in a protected folder**:
+  under Program Files (located through Windows rather than environment variables) **and** with real access-control lists that let
+  only SYSTEM, Administrators and TrustedInstaller change the file, its folder or the folders above it (some installers make their
+  own folder writable for everyone, which a location check alone would miss). Creating it needs an elevated process. The task XML is written to a new, unpredictably
   named file that is pinned read-only (no write, delete or rename) and verified before `schtasks` reads it.
   Command line equivalent: `ramkeeper startup --enable [--no-uac] | --disable | --status`.
   To use it, copy both executables to e.g. `C:\Program Files\ramkeeper\`, start the tray from there elevated, open Settings, Startup.
@@ -81,10 +99,10 @@ Run `ramkeeper.exe clean` from an elevated terminal. The tray asks for elevation
   programs (same planted-DLL risk); run it in a normal terminal or keep the tools under Program Files.
 - No state is left behind: the timer flags the tray set are undone when it exits and when a program is removed from the list
   (the CLI's `timer --apply` is explicit and is undone with `timer --revert`). The only persistent items are the settings file
-  and its `.bak`, the Run entry and the optional task, all removable from the Startup tab or with `ramkeeper startup --disable`.
+  its `.bak`, the activity log, the Run entry and the optional task, all removable from the Startup tab or with `ramkeeper startup --disable`.
 - The elevated task was verified end to end (created from a protected folder, highest privileges, no trigger, removed again).
   The real sign-in sequence (Run entry starts the task) was not exercised across a log-off.
 
 ## License
 
-`MIT OR Apache-2.0` is declared in `Cargo.toml`. License texts are still to be added by the repository owner.
+`MIT OR Apache-2.0`: see `LICENSE-MIT` and `LICENSE-APACHE`. The MIT notice names "The ramkeeper authors"; the repository owner should put their own name there.
