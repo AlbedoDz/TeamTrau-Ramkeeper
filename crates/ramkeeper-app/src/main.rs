@@ -65,6 +65,9 @@ usage:
   ramkeeper diag [--deep]
       Health report using signed Sysinternals tools: timer resolution, startup entries, and (with --deep)
       unsigned modules loaded in running programs.
+  ramkeeper log [--lines N]
+      Show the activity log: one line per cleaning with when (UTC), who started it, why, and the result.
+      Answers 'why was memory cleaned so often?'.
   ramkeeper settings
       Show the settings file and its current values.
   ramkeeper import
@@ -103,6 +106,9 @@ cách dùng:
   ramkeeper diag [--deep]
       Báo cáo sức khỏe bằng công cụ Sysinternals đã ký: độ phân giải timer, mục khởi động, và (với --deep)
       các module chưa ký đang nạp trong chương trình đang chạy.
+  ramkeeper log [--lines N]
+      Hiện nhật ký hoạt động: mỗi lần dọn một dòng gồm thời điểm (UTC), ai bắt đầu, lý do và kết quả.
+      Trả lời câu hỏi 'vì sao bộ nhớ bị dọn thường xuyên?'.
   ramkeeper settings
       Hiện file cài đặt và các giá trị hiện tại.
   ramkeeper import
@@ -209,19 +215,32 @@ fn run_auto(once: bool) -> Result<bool, String> {
     let policy = cfg.policy();
     let exclusions = Exclusions::new(cfg.exclusions.clone());
     let mut last: Option<Instant> = None;
+    let mut streak = 0u32; // automatic cleans in a row: the cooldown doubles for each (see AutoPolicy)
     loop {
         let snap = snapshot().map_err(|e| e.to_string())?;
+        let since = last.map(|t| t.elapsed());
         let input = Input {
             load_percent: snap.physical.percent(),
             low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0),
-            since_last_clean: last.map(|t| t.elapsed()),
+            since_last_clean: since,
+            streak,
         };
         match policy.evaluate(input) {
-            Decision::Clean(areas) => {
-                println!("load {}%: cleaning", input.load_percent);
+            Decision::Clean(areas, trigger) => {
+                streak = policy.next_streak(streak, since);
+                println!("load {}%: cleaning (trigger: {}, {} in a row)", input.load_percent, trigger.name(), streak + 1);
                 let options = CleanOptions { areas, allow_freeze_prone: policy.allow_freeze_prone, exclusions: exclusions.clone(), idle_trim: cfg.idle_trim };
+                let began = Instant::now();
                 let report = clean(&options).map_err(|e| e.to_string())?;
                 let ok = print_report(&report);
+                ramkeeper_core::log::append(&format!(
+                    "auto(cli) trigger={} areas=0x{:02X} gained={} took={:.1}s streak={streak} errors={}",
+                    trigger.name(),
+                    areas.0,
+                    format_bytes(report.gained()),
+                    began.elapsed().as_secs_f32(),
+                    usize::from(!ok)
+                ));
                 last = Some(Instant::now());
                 if once {
                     return Ok(ok);
@@ -241,6 +260,33 @@ fn run_auto(once: bool) -> Result<bool, String> {
         }
         std::thread::sleep(Duration::from_secs(5));
     }
+}
+
+/// Shows the end of the activity log (one line per cleaning: when, who, why, result).
+fn run_log(args: &[String]) -> Result<bool, String> {
+    let n = args.iter().position(|a| a == "--lines").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(30).clamp(1, 1000);
+    let path = ramkeeper_core::log::default_path().ok_or("ProgramData is not set")?;
+    let lines = ramkeeper_core::log::tail_of(&path, n);
+    let l = lang();
+    if lines.is_empty() {
+        println!("{} {}", l.pick("no cleaning has been recorded yet in", "chưa ghi nhận lần dọn nào trong"), path.display());
+        return Ok(true);
+    }
+    println!("{} (UTC), {}:", path.display(), l.pick("newest last", "mới nhất ở cuối"));
+    for line in &lines {
+        println!("{line}");
+    }
+    // A cleaning line is "<date> <time> <who> trigger=...": 3rd field is the starter.
+    fn starter(line: &str) -> &str {
+        line.split_whitespace().nth(2).unwrap_or("")
+    }
+    let autos = lines.iter().filter(|x| starter(x).starts_with("auto")).count();
+    let manuals = lines.iter().filter(|x| starter(x) == "manual").count();
+    println!("\n{}", match l {
+        ramkeeper_core::i18n::Lang::En => format!("{} lines shown: {autos} automatic cleanings, {manuals} manual.", lines.len()),
+        ramkeeper_core::i18n::Lang::Vi => format!("Hiển thị {} dòng: {autos} lần dọn tự động, {manuals} thủ công.", lines.len()),
+    });
+    Ok(true)
 }
 
 /// The settings to build on when a command is about to *write* the file. If the file exists but cannot
@@ -528,6 +574,7 @@ fn main() -> ExitCode {
         Some("diag") => run_diag(&args[1..]),
         Some("timer") => run_timer(&args[1..]),
         Some("startup") => run_startup(&args[1..]),
+        Some("log") => run_log(&args[1..]),
         Some("settings") => run_settings(),
         Some("help" | "--help" | "-h" | "/?") | None => {
             println!("{}", usage());

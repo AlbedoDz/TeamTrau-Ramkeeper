@@ -5,8 +5,9 @@
 //! * English or Vietnamese, chosen in the window itself;
 //! * "Optimize for this PC" fills the controls from `ramkeeper_core::tune` and explains why;
 //! * the Startup tab manages the Run entry and the optional elevated task (see `startup`);
-//! * sizes scale with the system DPI.
+//! * sizes scale with the DPI of the monitor the window is on, and follow it to another monitor (`WM_DPICHANGED`).
 
+use ramkeeper_core::wide;
 use core::ptr::{null, null_mut};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -18,11 +19,11 @@ use ramkeeper_core::privilege::is_elevated;
 use ramkeeper_core::startup::{self, TaskRefusal};
 use ramkeeper_core::tune;
 use ramkeeper_core::Areas;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, CLEARTYPE_QUALITY, COLOR_BTNFACE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, InvalidateRect, ScreenToClient, CLEARTYPE_QUALITY, COLOR_BTNFACE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, NMHDR, TCIF_TEXT, TCITEMW, TTTOOLINFOW};
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,6 +46,8 @@ const ID_LANG: i32 = 112;
 const ID_START: i32 = 113;
 const ID_NOUAC: i32 = 114;
 const ID_STATUS: i32 = 115;
+const ID_NOTIFY_MANUAL: i32 = 116;
+const ID_NOTIFY_AUTO: i32 = 117;
 const ID_AUTO_AREA: i32 = 120;
 const ID_MANUAL_AREA: i32 = 140;
 const ID_SAVE: i32 = 1;
@@ -74,10 +77,6 @@ const TTM_SETDELAYTIME: u32 = 0x403;
 const TTF_IDISHWND: u32 = 0x1;
 const TTF_SUBCLASS: u32 = 0x10;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
 type Rect4 = (i32, i32, i32, i32);
 
 /// State of the open window (the window lives on the UI thread only).
@@ -89,6 +88,8 @@ struct UiState {
     tab: usize,
     tip: usize,
     font: usize,
+    /// DPI the controls are currently laid out for
+    dpi: i32,
     /// control id -> detailed description
     descs: HashMap<i32, String>,
     /// tooltip text buffers must outlive the tooltip control
@@ -164,6 +165,7 @@ impl Builder {
         let buf = wide(text);
         let ptr = buf.as_ptr() as *mut u16;
         self.state.tip_text.push(buf);
+        // SAFETY: TTTOOLINFOW is plain data for which all-zero is a valid initial value.
         let mut ti: TTTOOLINFOW = unsafe { core::mem::zeroed() };
         ti.cbSize = size_of::<TTTOOLINFOW>() as u32;
         ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -194,6 +196,12 @@ impl Builder {
     }
 }
 
+/// The dialog font (Segoe UI 9 pt) at `dpi`. The window owns it and deletes it when it closes or is re-laid out.
+fn make_font(dpi: i32) -> *mut core::ffi::c_void {
+    // SAFETY: plain GDI object creation; the name is NUL terminated.
+    unsafe { CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr()) }
+}
+
 fn create_controls(hwnd: HWND) {
     let (current, lang) = CURRENT.with(|c| {
         let s = c.borrow().clone();
@@ -201,8 +209,14 @@ fn create_controls(hwnd: HWND) {
         (s, l)
     });
     let t = tr(lang);
-    let dpi = unsafe { GetDpiForSystem() } as i32;
-    let font = unsafe { CreateFontW(-(9 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr()) };
+    // SAFETY: plain DPI queries (the window being built, else the system).
+    let dpi = unsafe {
+        match GetDpiForWindow(hwnd) {
+            0 => GetDpiForSystem() as i32,
+            d => d as i32,
+        }
+    };
+    let font = make_font(dpi);
     let exe = std::env::current_exe().unwrap_or_default();
     let state = UiState {
         lang,
@@ -211,6 +225,7 @@ fn create_controls(hwnd: HWND) {
         tab: 0,
         tip: 0,
         font: font as usize,
+        dpi,
         descs: HashMap::new(),
         tip_text: Vec::new(),
         initial: startup::state(&exe),
@@ -234,6 +249,7 @@ fn create_controls(hwnd: HWND) {
     b.state.tab = tab as usize;
     for (i, name) in [t.tab_general, t.tab_areas, t.tab_programs, t.tab_startup].iter().enumerate() {
         let text = wide(name);
+        // SAFETY: TCITEMW is plain data for which all-zero is a valid initial value.
         let mut item: TCITEMW = unsafe { core::mem::zeroed() };
         item.mask = TCIF_TEXT;
         item.pszText = text.as_ptr() as *mut u16;
@@ -255,8 +271,10 @@ fn create_controls(hwnd: HWND) {
     b.label(t.lbl_mib, (346, 154, 180, 20));
     b.check(t.chk_freeze, (24, 186, 510, 36), ID_FREEZE, t.desc_freeze, true);
     b.check(t.chk_idle, (24, 228, 510, 36), ID_IDLE, t.desc_idle, true);
-    b.label(t.lbl_language, (24, 282, 120, 20));
-    let combo = b.add("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, (150, 278, 260, 140), ID_LANG, Some(t.desc_language));
+    b.check(t.chk_notify_manual, (24, 272, 510, 22), ID_NOTIFY_MANUAL, t.desc_notify_manual, false);
+    b.check(t.chk_notify_auto, (24, 298, 510, 22), ID_NOTIFY_AUTO, t.desc_notify_auto, false);
+    b.label(t.lbl_language, (24, 340, 120, 20));
+    let combo = b.add("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, (150, 336, 260, 140), ID_LANG, Some(t.desc_language));
     for item in [t.lang_auto, "English", "Tiếng Việt"] {
         // SAFETY: NUL terminated item text.
         unsafe { SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM) };
@@ -290,11 +308,11 @@ fn create_controls(hwnd: HWND) {
 
     // ---- always visible
     b.page = usize::MAX;
-    b.add("BUTTON", t.grp_desc, BS_GROUPBOX, 0, (10, 340, 540, 118), -1, None);
-    b.add("STATIC", t.desc_intro, 0, 0, (24, 360, 512, 92), ID_DESC, None);
-    b.button(t.btn_optimize, (10, 470, 170, 30), ID_OPTIMIZE, false, t.desc_optimize);
-    b.button(t.btn_save, (370, 470, 84, 30), ID_SAVE, true, t.desc_save);
-    b.button(t.btn_cancel, (460, 470, 90, 30), ID_CANCEL, false, t.desc_save);
+    b.add("BUTTON", t.grp_desc, BS_GROUPBOX, 0, (10, 376, 540, 130), -1, None);
+    b.add("STATIC", t.desc_intro, 0, 0, (24, 396, 512, 104), ID_DESC, None);
+    b.button(t.btn_optimize, (10, 516, 170, 30), ID_OPTIMIZE, false, t.desc_optimize);
+    b.button(t.btn_save, (370, 516, 84, 30), ID_SAVE, true, t.desc_save);
+    b.button(t.btn_cancel, (460, 516, 90, 30), ID_CANCEL, false, t.desc_save);
 
     let Builder { state, .. } = b;
     STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -367,6 +385,8 @@ fn fill(hwnd: HWND, s: &Settings) {
     set_check(hwnd, ID_INTERVAL_ON, s.interval_enable);
     set_check(hwnd, ID_FREEZE, s.allow_freeze_prone);
     set_check(hwnd, ID_IDLE, s.idle_trim);
+    set_check(hwnd, ID_NOTIFY_MANUAL, s.notify_manual);
+    set_check(hwnd, ID_NOTIFY_AUTO, s.notify_auto);
     for (i, a) in Areas::ORDER.iter().enumerate() {
         set_check(hwnd, ID_AUTO_AREA + i as i32, s.auto_areas.contains(*a));
         set_check(hwnd, ID_MANUAL_AREA + i as i32, s.manual_areas.contains(*a));
@@ -393,6 +413,8 @@ fn read(hwnd: HWND, base: &Settings) -> Settings {
         sysinternals_dir: base.sysinternals_dir.clone(),
         timer_ignore: get_text(hwnd, ID_TIMER).split(',').map(str::to_string).collect(),
         language: language_setting(lang_index).to_string(),
+        notify_manual: checked(hwnd, ID_NOTIFY_MANUAL),
+        notify_auto: checked(hwnd, ID_NOTIFY_AUTO),
     }
     .clamped()
 }
@@ -551,10 +573,73 @@ fn on_command(hwnd: HWND, wparam: WPARAM) {
     }
 }
 
+struct Rescale {
+    parent: HWND,
+    old: i32,
+    new: i32,
+    font: usize,
+}
+
+/// SAFETY (contract): called by EnumChildWindows with `l` pointing at the live `Rescale` of the caller.
+unsafe extern "system" fn rescale_child(child: HWND, l: LPARAM) -> i32 {
+    // SAFETY: see the contract above.
+    let s = unsafe { &*(l as *const Rescale) };
+    // SAFETY: plain window queries and moves of a live child; only direct children are laid out by us
+    // (a combo box manages its own inner edit).
+    unsafe {
+        if GetParent(child) != s.parent {
+            return 1;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(child, &mut r);
+        let mut origin = POINT { x: r.left, y: r.top };
+        ScreenToClient(s.parent, &mut origin);
+        let f = |v: i32| (v as i64 * s.new as i64 / s.old as i64) as i32;
+        SetWindowPos(child, null_mut(), f(origin.x), f(origin.y), f(r.right - r.left), f(r.bottom - r.top), SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(child, WM_SETFONT, s.font as WPARAM, 1);
+    }
+    1
+}
+
+/// The window moved to a monitor with another DPI: re-lay the controls out at the new scale (keeping what
+/// the user has typed) and move/resize the window to the rectangle Windows suggests.
+fn on_dpi_changed(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let new = ((wparam >> 16) & 0xFFFF) as i32;
+    let Some((old, old_font)) = with_state(|s| (s.dpi, s.font)) else { return };
+    if new <= 0 || old <= 0 || new == old {
+        return;
+    }
+    let font = make_font(new);
+    let job = Rescale { parent: hwnd, old, new, font: font as usize };
+    // SAFETY: `job` outlives the synchronous enumeration; for WM_DPICHANGED a non-zero `lparam` points at the suggested RECT.
+    unsafe {
+        EnumChildWindows(hwnd, Some(rescale_child), &job as *const Rescale as LPARAM);
+        // Windows always passes its suggestion; without one (never in practice) scale the current rectangle.
+        let r = if lparam == 0 {
+            let mut cur = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(hwnd, &mut cur);
+            RECT { left: cur.left, top: cur.top, right: cur.left + (cur.right - cur.left) * new / old, bottom: cur.top + (cur.bottom - cur.top) * new / old }
+        } else {
+            *(lparam as *const RECT)
+        };
+        SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        DeleteObject(old_font as _);
+        InvalidateRect(hwnd, null(), 1);
+    }
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.dpi = new;
+            st.font = font as usize;
+        }
+    });
+}
+
+/// SAFETY (contract): Windows calls this on the UI thread with the window it created.
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => create_controls(hwnd),
         WM_COMMAND => on_command(hwnd, wparam),
+        WM_DPICHANGED => on_dpi_changed(hwnd, wparam, lparam),
         WM_NOTIFY => {
             // SAFETY: for WM_NOTIFY, lparam points to an NMHDR.
             let hdr = unsafe { &*(lparam as *const NMHDR) };
@@ -565,6 +650,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 show_page(page.max(0) as usize);
             }
         }
+        // SAFETY: closing our own window from its window procedure.
         WM_CLOSE => unsafe {
             DestroyWindow(hwnd);
         },
@@ -593,6 +679,7 @@ pub fn open(current: Settings, on_saved: OnSaved) {
     let title = tr(current.lang()).win_title;
     CURRENT.with(|c| *c.borrow_mut() = current);
     ON_SAVED.with(|c| c.set(Some(on_saved)));
+    // SAFETY: a plain system query.
     let dpi = unsafe { GetDpiForSystem() } as i32;
     let scale = |v: i32| v * dpi / 96;
     // SAFETY: class registration and window creation on the UI thread.
@@ -614,7 +701,7 @@ pub fn open(current: Settings, on_saved: OnSaved) {
         };
         RegisterClassW(&wc); // fails harmlessly when already registered
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: scale(560), bottom: scale(512) };
+        let mut r = RECT { left: 0, top: 0, right: scale(560), bottom: scale(558) };
         AdjustWindowRectEx(&mut r, style, 0, WS_EX_CONTROLPARENT);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
@@ -626,5 +713,65 @@ pub fn open(current: Settings, on_saved: OnSaved) {
         OPEN.with(|o| o.set(hwnd as usize));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handles every message that is waiting (the window lives on this thread).
+    fn pump() {
+        // SAFETY: standard message pump on the thread that owns the window.
+        unsafe {
+            let mut msg: MSG = core::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn width_of(hwnd: HWND, id: i32) -> i32 {
+        // SAFETY: plain queries on a live window and its child.
+        unsafe {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(GetDlgItem(hwnd, id), &mut r);
+            r.right - r.left
+        }
+    }
+
+    #[test]
+    fn moving_to_a_denser_monitor_rescales_the_controls_and_keeps_what_was_typed() {
+        open(Settings::default(), |_| {});
+        let hwnd = window();
+        assert!(!hwnd.is_null(), "the settings window should open");
+        pump();
+        let (dpi, field) = with_state(|s| (s.dpi, ID_LOAD)).unwrap();
+        // SAFETY: the edit box belongs to the window created above.
+        unsafe { SetDlgItemTextW(hwnd, ID_LOAD, wide("77").as_ptr()) };
+        let before = width_of(hwnd, field);
+        assert!(before > 0);
+
+        let new = dpi * 3 / 2;
+        // SAFETY: a null suggested rectangle is handled by scaling the current one.
+        unsafe { SendMessageW(hwnd, WM_DPICHANGED, ((new as usize) << 16) | new as usize, 0) };
+        pump();
+
+        let after = width_of(hwnd, field);
+        assert!((after - before * 3 / 2).abs() <= 2, "control width {before} -> {after} should grow by 1.5x");
+        assert_eq!(with_state(|s| s.dpi), Some(new));
+        let mut text = [0u16; 8];
+        // SAFETY: the buffer length is passed.
+        let n = unsafe { GetDlgItemTextW(hwnd, ID_LOAD, text.as_mut_ptr(), 8) };
+        assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "77", "typed text survives the re-layout");
+
+        // the same message again changes nothing
+        unsafe { SendMessageW(hwnd, WM_DPICHANGED, ((new as usize) << 16) | new as usize, 0) };
+        assert_eq!(width_of(hwnd, field), after);
+        // SAFETY: closing our own window.
+        unsafe { DestroyWindow(hwnd) };
+        pump();
+        assert!(window().is_null());
     }
 }

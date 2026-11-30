@@ -7,16 +7,17 @@
 mod settings_ui;
 mod strings;
 
+use ramkeeper_core::wide;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use ramkeeper_core::config::{self, Settings};
 use ramkeeper_core::i18n::Lang;
-use ramkeeper_core::policy::{Decision, Input};
+use ramkeeper_core::policy::{Decision, Input, Trigger};
 use ramkeeper_core::startup;
 use ramkeeper_core::privilege::is_elevated;
 use ramkeeper_core::process::Exclusions;
-use ramkeeper_core::{clean, snapshot, tune, Areas, CleanOptions};
+use ramkeeper_core::{clean, format_bytes, snapshot, tune, Areas, CleanOptions};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,6 +47,12 @@ struct App {
     taskbar_created: u32,
     /// The "needs administrator rights" balloon is shown once per run, not on every tick.
     warned_not_elevated: bool,
+    /// Automatic cleans in a row (drives the cooldown back-off).
+    streak: u32,
+    /// When the last balloon about a cleaning was shown.
+    last_balloon: Option<Instant>,
+    /// Modification time of the settings file when it was last read (for the automatic reload).
+    settings_mtime: Option<std::time::SystemTime>,
 }
 
 thread_local! {
@@ -57,11 +64,17 @@ thread_local! {
         busy: false,
         taskbar_created: 0,
         warned_not_elevated: false,
+        streak: 0,
+        last_balloon: None,
+        settings_mtime: None,
     });
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+/// Whether a finished cleaning gets a balloon. Manual: follows the setting. Automatic: only if asked for,
+/// and never more than one per BALLOON_MIN_GAP (`quiet_long_enough`); a failing automatic clean is
+/// reported at most that often even when balloons are off, so a problem is neither hidden nor repeated.
+fn balloon_wanted(was_auto: bool, ok: bool, notify_manual: bool, notify_auto: bool, quiet_long_enough: bool) -> bool {
+    if was_auto { (notify_auto || !ok) && quiet_long_enough } else { notify_manual }
 }
 
 fn copy_wide<const N: usize>(dst: &mut [u16; N], s: &str) {
@@ -195,10 +208,23 @@ fn refresh(hwnd: HWND) -> Option<Input> {
             unsafe { DestroyIcon(old) };
         }
     }
-    Some(Input { load_percent: percent, low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0), since_last_clean })
+    // the back-off streak is filled in by `tick`, which owns that state
+    Some(Input { load_percent: percent, low_priority_standby: snap.lists.map_or(0, |l| l.standby_priority0), since_last_clean, streak: 0 })
 }
 
-fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>, idle_trim: bool) {
+/// Who started a cleaning.
+#[derive(Clone, Copy)]
+enum Origin {
+    Manual,
+    Auto(Trigger),
+}
+
+/// At most one automatic-cleaning balloon per this long, whatever the settings say.
+const BALLOON_MIN_GAP: Duration = Duration::from_secs(10 * 60);
+const DONE_OK: usize = 1;
+const DONE_AUTO: usize = 2;
+
+fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<String>, idle_trim: bool, origin: Origin) {
     if !is_elevated() {
         // Say it once; a balloon every tick would be a nuisance while memory stays above the limit.
         let first_time = APP.with(|a| !std::mem::replace(&mut a.borrow_mut().warned_not_elevated, true));
@@ -209,22 +235,43 @@ fn start_clean(hwnd: HWND, areas: Areas, allow_freeze: bool, exclusions: Vec<Str
         }
         return;
     }
-    let started = APP.with(|a| {
+    // Claim the "busy" slot; an automatic clean also advances the back-off streak (see AutoPolicy::next_streak).
+    let streak = APP.with(|a| {
         let mut app = a.borrow_mut();
-        !std::mem::replace(&mut app.busy, true)
+        if std::mem::replace(&mut app.busy, true) {
+            return None;
+        }
+        if let Origin::Auto(_) = origin {
+            let since = app.last_clean.map(|t| t.elapsed());
+            app.streak = app.settings.policy().next_streak(app.streak, since);
+        }
+        Some(app.streak)
     });
-    if !started {
-        return;
-    }
+    let Some(streak) = streak else { return };
     let target = hwnd as usize;
     std::thread::spawn(move || {
+        let began = Instant::now();
         let options = CleanOptions { areas, allow_freeze_prone: allow_freeze, exclusions: Exclusions::new(exclusions), idle_trim };
-        let (ok, gained) = match clean(&options) {
-            Ok(r) => (r.outcomes.iter().all(|(_, o)| o.is_ok()), r.gained()),
-            Err(_) => (false, 0),
+        let (ok, gained, errors) = match clean(&options) {
+            Ok(r) => {
+                let errors = r.outcomes.iter().filter(|(_, o)| o.is_err()).count() + usize::from(matches!(r.idle, Some(Err(_))));
+                (errors == 0, r.gained(), errors)
+            }
+            Err(_) => (false, 0, 1),
         };
+        let (who, why) = match origin {
+            Origin::Manual => ("manual", "-"),
+            Origin::Auto(t) => ("auto", t.name()),
+        };
+        ramkeeper_core::log::append(&format!(
+            "{who} trigger={why} areas=0x{:02X} idle_trim={idle_trim} gained={} took={:.1}s streak={streak} errors={errors}",
+            areas.0,
+            format_bytes(gained),
+            began.elapsed().as_secs_f32()
+        ));
+        let flags = if ok { DONE_OK } else { 0 } | if matches!(origin, Origin::Auto(_)) { DONE_AUTO } else { 0 };
         // SAFETY: posting to a window handle owned by the UI thread; failure is harmless.
-        unsafe { PostMessageW(target as HWND, WM_CLEAN_DONE, usize::from(ok), gained.min(isize::MAX as u64) as isize) };
+        unsafe { PostMessageW(target as HWND, WM_CLEAN_DONE, flags, gained.min(isize::MAX as u64) as isize) };
     });
 }
 
@@ -233,35 +280,69 @@ thread_local! {
 }
 
 /// Programs listed in TimerIgnore lose the flag when they restart, so it is re-applied every ~60 s.
-fn reapply_timer_flags() {
-    let due = TICKS.with(|t| {
-        let n = t.get();
-        t.set(n.wrapping_add(1));
-        n % 30 == 0
-    });
-    if !due {
+fn reapply_timer_flags(tick_no: u32) {
+    if tick_no % 30 != 0 {
         return;
     }
     let names = APP.with(|a| Exclusions::new(a.borrow().settings.timer_ignore.clone()));
-    let _ = ramkeeper_core::timer::apply(&names, true);
+    if let Err(e) = ramkeeper_core::timer::apply(&names, true) {
+        ramkeeper_core::log::append(&format!("timer flags: could not list processes ({e})"));
+    }
+}
+
+fn file_mtime() -> Option<std::time::SystemTime> {
+    settings_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+}
+
+/// Picks up edits made outside the tray (a text editor, `ramkeeper tune --apply`) without a restart:
+/// checked every ~10 s and skipped while the Settings window is open so it never changes under the user.
+fn reload_if_changed(hwnd: HWND, tick_no: u32) {
+    if tick_no % 5 != 0 || !settings_ui::window().is_null() {
+        return;
+    }
+    let seen = file_mtime();
+    let changed = APP.with(|a| {
+        let mut app = a.borrow_mut();
+        let changed = app.settings_mtime != seen;
+        app.settings_mtime = seen; // remember it even if the file turns out unusable: warn once, not every check
+        changed
+    });
+    if !changed {
+        return;
+    }
+    match load_settings_checked() {
+        (fresh, None) => {
+            if APP.with(|a| a.borrow().settings != fresh) {
+                set_settings(fresh);
+                ramkeeper_core::log::append("settings file changed on disk: reloaded");
+            }
+        }
+        (_, Some(error)) => balloon(hwnd, &strings::settings_unreadable(lang(), &error)),
+    }
 }
 
 fn tick(hwnd: HWND) {
-    reapply_timer_flags();
+    let tick_no = TICKS.with(|t| {
+        let n = t.get();
+        t.set(n.wrapping_add(1));
+        n
+    });
+    reapply_timer_flags(tick_no);
+    reload_if_changed(hwnd, tick_no);
     let Some(input) = refresh(hwnd) else { return };
     let (decision, allow, exclusions, busy, idle) = APP.with(|a| {
         let app = a.borrow();
         let policy = app.settings.policy();
         (
-            app.settings.auto_enable.then(|| policy.evaluate(input)),
+            app.settings.auto_enable.then(|| policy.evaluate(Input { streak: app.streak, ..input })),
             policy.allow_freeze_prone,
             app.settings.exclusions.clone(),
             app.busy,
             app.settings.idle_trim,
         )
     });
-    if let (Some(Decision::Clean(areas)), false) = (decision, busy) {
-        start_clean(hwnd, areas, allow, exclusions, idle);
+    if let (Some(Decision::Clean(areas, trigger)), false) = (decision, busy) {
+        start_clean(hwnd, areas, allow, exclusions, idle, Origin::Auto(trigger));
     }
 }
 
@@ -270,7 +351,7 @@ fn manual_clean(hwnd: HWND) {
         let app = a.borrow();
         (app.settings.manual_areas, app.settings.allow_freeze_prone, app.settings.exclusions.clone(), app.settings.idle_trim)
     });
-    start_clean(hwnd, areas, allow, exclusions, idle);
+    start_clean(hwnd, areas, allow, exclusions, idle, Origin::Manual);
 }
 
 fn show_menu(hwnd: HWND) {
@@ -302,6 +383,7 @@ fn set_settings(s: Settings) {
         let removed = ramkeeper_core::timer::removed_names(&app.settings.timer_ignore, &s.timer_ignore);
         app.settings = s;
         app.percent = None; // refresh icon tooltip on the next tick
+        app.settings_mtime = file_mtime(); // what we hold now is what is on disk
         removed
     });
     if !removed.is_empty() {
@@ -361,11 +443,14 @@ fn toggle_auto(hwnd: HWND) {
             let mut app = a.borrow_mut();
             app.settings = s;
             app.percent = None; // force the tooltip to refresh
+            app.settings_mtime = file_mtime();
         }),
         Err(e) => balloon(hwnd, &strings::save_failed_balloon(lang, &e.to_string())),
     }
 }
 
+/// SAFETY (contract): Windows calls this on the UI thread with the window it created; every Win32 call
+/// below receives that handle or values taken from the message.
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wparam == TIMER_ID => tick(hwnd),
@@ -386,21 +471,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             _ => {}
         },
         WM_CLEAN_DONE => {
-            let (icon, auto, lang) = APP.with(|a| {
+            let (ok, was_auto) = (wparam & DONE_OK != 0, wparam & DONE_AUTO != 0);
+            let (icon, auto, lang, show) = APP.with(|a| {
                 let mut app = a.borrow_mut();
                 app.busy = false;
                 app.last_clean = Some(Instant::now());
                 app.percent = None;
-                (app.icon, app.settings.auto_enable, app.settings.lang())
+                let quiet_long_enough = app.last_balloon.is_none_or(|t| t.elapsed() >= BALLOON_MIN_GAP);
+                let show = balloon_wanted(was_auto, ok, app.settings.notify_manual, app.settings.notify_auto, quiet_long_enough);
+                if show {
+                    app.last_balloon = Some(Instant::now());
+                }
+                (app.icon, app.settings.auto_enable, app.settings.lang(), show)
             });
             // "Available" includes reusable cache, so this is not memory freed from programs and not a speed-up.
-            let text = strings::cleaned_balloon(lang, wparam != 0, lparam.max(0) as u64);
-            // Keep the real tooltip (fresh numbers), not a placeholder, while the balloon is shown.
+            let text = strings::cleaned_balloon(lang, ok, lparam.max(0) as u64);
+            // Keep the real tooltip (fresh numbers), not a placeholder, whether or not a balloon is shown.
             let tip = match snapshot() {
                 Ok(s) => strings::tooltip(lang, s.physical.percent(), s.physical.available, s.lists.map(|l| l.standby_total), auto),
                 Err(_) => "ramkeeper".to_string(),
             };
-            notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", &text)));
+            notify(NIM_MODIFY, hwnd, icon, &tip, show.then_some(("ramkeeper", text.as_str())));
         }
         WM_POWERBROADCAST => match wparam {
             // SAFETY: timer calls on our own window.
@@ -410,6 +501,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                 // do not clean right after waking up just because time "passed" while asleep
                 APP.with(|a| a.borrow_mut().last_clean = Some(Instant::now()));
+                // SAFETY: re-arms our own timer on our own window.
                 unsafe { SetTimer(hwnd, TIMER_ID, TICK_MS, None) };
             }
             _ => {}
@@ -511,6 +603,7 @@ fn main() {
     APP.with(|a| {
         let mut app = a.borrow_mut();
         app.settings = loaded;
+        app.settings_mtime = file_mtime();
         // SAFETY: plain registration of a window message.
         app.taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     });
@@ -575,5 +668,45 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_clean_follows_the_setting_and_ignores_the_rate_limit() {
+        assert!(balloon_wanted(false, true, true, false, false));
+        assert!(!balloon_wanted(false, true, false, true, true));
+        assert!(balloon_wanted(false, false, true, false, false), "a manual failure is shown when manual balloons are on");
+    }
+
+    #[test]
+    fn automatic_success_is_silent_unless_asked_for_and_then_rate_limited() {
+        assert!(!balloon_wanted(true, true, true, false, true), "default: no balloon after an automatic clean");
+        assert!(balloon_wanted(true, true, false, true, true));
+        assert!(!balloon_wanted(true, true, false, true, false), "asked for, but one was shown a moment ago");
+    }
+
+    #[test]
+    fn an_automatic_failure_is_reported_even_with_balloons_off_but_not_repeatedly() {
+        assert!(balloon_wanted(true, false, false, false, true));
+        assert!(!balloon_wanted(true, false, false, false, false));
+    }
+
+    #[test]
+    fn copy_wide_truncates_and_always_terminates() {
+        let mut buf = [0xFFFFu16; 4];
+        copy_wide(&mut buf, "abcdef");
+        assert_eq!(buf, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        let mut short = [0xFFFFu16; 8];
+        copy_wide(&mut short, "hi");
+        assert_eq!(&short[..3], &[b'h' as u16, b'i' as u16, 0]);
+    }
+
+    #[test]
+    fn rgb_packs_as_a_colorref() {
+        assert_eq!(rgb(0x11, 0x22, 0x33), 0x0033_2211);
     }
 }
