@@ -27,7 +27,11 @@ does instead is stay cheap and safe, and avoid the most harmful defaults of memo
   (per process, reversible, `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`). Its CPU/battery benefit is **not** proven.
 - `ramkeeper diag` runs a fixed set of Sysinternals tools (ClockRes, Autoruns CLI, ListDLLs) only if the file has a
   valid Authenticode signature and you already accepted the tool's license. It never passes `-accepteula`.
-- Settings are an INI file (`%APPDATA%\ramkeeper\ramkeeper.ini`), written atomically, size-capped when read, numbers clamped.
+- Settings are an INI file (`%APPDATA%\ramkeeper\ramkeeper.ini`), numbers clamped, size-capped when read, decoded from UTF-8,
+  UTF-16 or legacy 8-bit files. Writes are atomic, skipped when nothing changed, and keep the previous file as
+  `ramkeeper.ini.bak`. A file that exists but cannot be used is reported, never silently replaced by defaults.
+  `tune --apply`, the Optimize button and `import` merge into your settings instead of overwriting them, and the tray
+  re-reads the file before changing it so a hand edit is not undone by stale memory.
   Compatible keys can be imported from Mem Reduct with `ramkeeper import`.
 - No network code, no auto-updater.
 

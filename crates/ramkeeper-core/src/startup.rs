@@ -250,6 +250,38 @@ pub fn stage_file(bytes: &[u8]) -> std::io::Result<(PathBuf, std::fs::File)> {
     }
 }
 
+// ------------------------------------------------------------------ what Save should change
+
+/// What to do with the elevated task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStep {
+    Leave,
+    Create,
+    Delete,
+}
+
+/// The changes needed to go from the current state to what the Startup tab asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// `Some(true)` write the Run entry, `Some(false)` delete it, `None` leave it.
+    pub run_key: Option<bool>,
+    pub task: TaskStep,
+}
+
+/// Pure planning, so Save never touches something the user did not change. In particular an
+/// elevated task that exists without a Run entry (not shown as "enabled") is left alone unless the
+/// user asks for it; only an option that was shown as enabled and is now cleared deletes the task.
+pub fn plan(initial: State, want_start: bool, want_no_uac: bool) -> Plan {
+    let shown_enabled = initial.run_key && initial.task;
+    let want_task = want_start && want_no_uac;
+    let task = match (want_task, shown_enabled) {
+        (true, false) => TaskStep::Create,
+        (false, true) => TaskStep::Delete,
+        _ => TaskStep::Leave,
+    };
+    Plan { run_key: (want_start != initial.run_key).then_some(want_start), task }
+}
+
 // ------------------------------------------------------------------ overall state
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +371,42 @@ mod tests {
         drop((g1, g2));
         let _ = std::fs::remove_file(p1);
         let _ = std::fs::remove_file(p2);
+    }
+
+    fn st(run_key: bool, task: bool) -> State {
+        State { run_key, task }
+    }
+
+    #[test]
+    fn saving_without_changes_never_touches_anything() {
+        for (run, task) in [(false, false), (true, false), (true, true)] {
+            let initial = st(run, task);
+            let p = plan(initial, run, run && task);
+            assert_eq!(p, Plan { run_key: None, task: TaskStep::Leave }, "{initial:?}");
+        }
+    }
+
+    #[test]
+    fn an_orphan_task_without_a_run_entry_survives_a_plain_save() {
+        // the bug: Run absent + task present showed "no UAC" unchecked, and Save deleted the task
+        let p = plan(st(false, true), false, false);
+        assert_eq!(p, Plan { run_key: None, task: TaskStep::Leave });
+    }
+
+    #[test]
+    fn clearing_what_was_enabled_removes_it() {
+        assert_eq!(plan(st(true, true), true, false), Plan { run_key: None, task: TaskStep::Delete }, "untick no-UAC");
+        assert_eq!(plan(st(true, true), false, false), Plan { run_key: Some(false), task: TaskStep::Delete }, "untick start: both go");
+        assert_eq!(plan(st(true, false), false, false), Plan { run_key: Some(false), task: TaskStep::Leave });
+    }
+
+    #[test]
+    fn enabling_creates_what_is_missing() {
+        assert_eq!(plan(st(false, false), true, false), Plan { run_key: Some(true), task: TaskStep::Leave });
+        assert_eq!(plan(st(false, false), true, true), Plan { run_key: Some(true), task: TaskStep::Create });
+        assert_eq!(plan(st(true, false), true, true), Plan { run_key: None, task: TaskStep::Create });
+        // no-UAC only makes sense together with the Run entry
+        assert_eq!(plan(st(false, false), false, true), Plan { run_key: None, task: TaskStep::Leave });
     }
 
     #[test]

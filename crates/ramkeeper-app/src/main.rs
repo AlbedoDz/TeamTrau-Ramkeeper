@@ -218,12 +218,29 @@ fn run_auto(once: bool) -> Result<bool, String> {
     }
 }
 
+/// The settings to build on when a command is about to *write* the file. If the file exists but cannot
+/// be used (too large, unreadable) the command stops instead of replacing the user's data with defaults.
+fn current_for_writing(path: &std::path::Path) -> Result<Settings, String> {
+    config::load_checked(path).map_err(|e| {
+        let l = lang();
+        format!(
+            "{} {}: {e}. {}",
+            l.pick("the settings file", "file cài đặt"),
+            path.display(),
+            l.pick("cannot be used, so nothing was written. Fix or rename it and try again.", "không dùng được nên chưa ghi gì. Hãy sửa hoặc đổi tên rồi thử lại.")
+        )
+    })
+}
+
 fn run_import() -> Result<bool, String> {
     let src = config::memreduct_path().ok_or("APPDATA is not set")?;
     let dst = config::default_path().ok_or("APPDATA is not set")?;
-    let s = config::import_memreduct(&src).ok_or_else(|| format!("no readable Mem Reduct settings at {}", src.display()))?;
+    let current = current_for_writing(&dst)?;
+    let s = config::import_memreduct(&src, &current)
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .ok_or_else(|| format!("no Mem Reduct settings at {}", src.display()))?;
     config::save_atomic(&dst, &s).map_err(|e| e.to_string())?;
-    println!("imported auto-clean {} at {}% from {}\nwrote {}", if s.auto_enable { "on" } else { "off" }, s.load_percent, src.display(), dst.display());
+    println!("imported auto-clean {} at {}% from {}\nwrote {} (your other settings were kept; the previous file is ramkeeper.ini.bak)", if s.auto_enable { "on" } else { "off" }, s.load_percent, src.display(), dst.display());
     Ok(true)
 }
 
@@ -246,8 +263,9 @@ fn run_tune(args: &[String]) -> Result<bool, String> {
     row("protected processes", current.exclusions.join(","), rec.settings.exclusions.join(","));
     if args.iter().any(|a| a == "--apply") {
         let path = config::default_path().ok_or("APPDATA is not set")?;
-        config::save_atomic(&path, &rec.settings).map_err(|e| e.to_string())?;
-        println!("\napplied: wrote {}", path.display());
+        let merged = current_for_writing(&path)?.with_recommendation(&rec.settings);
+        config::save_atomic(&path, &merged).map_err(|e| e.to_string())?;
+        println!("\napplied: wrote {} (language, timer list, Sysinternals folder and your own protected programs were kept; the previous file is ramkeeper.ini.bak)", path.display());
     } else {
         println!("\nnothing changed. Run `ramkeeper tune --apply` to save these values.");
     }

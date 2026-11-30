@@ -143,16 +143,39 @@ impl Settings {
         s
     }
 
-    /// Imports the compatible subset of a Mem Reduct file. Mem Reduct's own mask
-    /// (`ReductMask2`) is honoured for manual cleans; the automatic mask stays our
-    /// safer default unless `AutoMask` is present.
-    pub fn from_memreduct_ini(text: &str) -> Settings {
+    /// Applies the compatible subset of a Mem Reduct file on top of `self`, leaving every other
+    /// setting as it is. Mem Reduct's own mask (`ReductMask2`) is honoured for manual cleans; the
+    /// automatic mask is not importable. Only an allow-list of keys is read.
+    pub fn merge_memreduct_ini(&self, text: &str) -> Settings {
         const ALLOWED: [&str; 5] =
             ["autoreductenable", "autoreductvalue", "autoreductintervalenable", "autoreductintervalvalue", "reductmask2"];
         let mut m = parse_section(text, "memreduct");
         m.retain(|k, _| ALLOWED.contains(&k.as_str()));
-        let mut s = Settings::default();
+        let mut s = self.clone();
         s.apply(&m);
+        s
+    }
+
+    /// Same as [`Settings::merge_memreduct_ini`] starting from the defaults.
+    pub fn from_memreduct_ini(text: &str) -> Settings {
+        Settings::default().merge_memreduct_ini(text)
+    }
+
+    /// Takes the decisions of a recommendation and keeps everything it does not decide: language,
+    /// timer list and Sysinternals folder are untouched, and the user's own protected programs stay
+    /// (newly detected ones are added after them).
+    pub fn with_recommendation(&self, rec: &Settings) -> Settings {
+        let mut s = rec.clone();
+        s.language = self.language.clone();
+        s.timer_ignore = self.timer_ignore.clone();
+        s.sysinternals_dir = self.sysinternals_dir.clone();
+        let mut protected = self.exclusions.clone();
+        for name in &rec.exclusions {
+            if !protected.contains(name) {
+                protected.push(name.clone());
+            }
+        }
+        s.exclusions = protected;
         s
     }
 
@@ -205,31 +228,103 @@ pub fn memreduct_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Henry++").join("Mem Reduct").join("memreduct.ini"))
 }
 
-fn read_capped(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+/// Why a settings file that exists could not be used. A *missing* file is not an error.
+#[derive(Debug)]
+pub enum LoadError {
+    /// Larger than the 64 KiB cap.
+    TooLarge(u64),
+    NotAFile,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::TooLarge(n) => write!(f, "the file is {n} bytes, over the {MAX_FILE_BYTES} byte limit"),
+            LoadError::NotAFile => write!(f, "the path is not a regular file"),
+            LoadError::Io(e) => write!(f, "{e}"),
+        }
     }
-    std::fs::read_to_string(path).ok()
 }
 
+/// Decodes a settings file the way Windows editors may have saved it: UTF-8 (with or without BOM),
+/// UTF-16 with BOM (Notepad "Unicode"), or a legacy 8-bit encoding (each byte kept as one character,
+/// which is lossless for the ASCII keys and values this file uses).
+pub fn decode_ini(bytes: &[u8]) -> String {
+    let utf16 = |body: &[u8], le: bool| {
+        let units: Vec<u16> =
+            body.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(body, true);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(body, false);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(body) {
+        Ok(s) => s.to_string(),
+        Err(_) => body.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// `Ok(None)` when the file does not exist; `Err` when it exists but cannot be used.
+fn read_ini(path: &Path) -> Result<Option<String>, LoadError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(LoadError::Io(e)),
+    };
+    if !meta.is_file() {
+        return Err(LoadError::NotAFile);
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(LoadError::TooLarge(meta.len()));
+    }
+    std::fs::read(path).map(|b| Some(decode_ini(&b))).map_err(LoadError::Io)
+}
+
+/// Loads the settings. A missing file gives the defaults; an unusable file is an error, so the caller
+/// can tell "nothing saved yet" from "something is wrong" and avoid overwriting the user's file.
+pub fn load_checked(path: &Path) -> Result<Settings, LoadError> {
+    Ok(read_ini(path)?.map(|t| Settings::from_ini(&t)).unwrap_or_default())
+}
+
+/// Convenience for read-only callers that can live with the defaults.
 pub fn load(path: &Path) -> Settings {
-    read_capped(path).map(|t| Settings::from_ini(&t)).unwrap_or_default()
+    load_checked(path).unwrap_or_default()
 }
 
-pub fn import_memreduct(path: &Path) -> Option<Settings> {
-    read_capped(path).map(|t| Settings::from_memreduct_ini(&t))
+/// Applies a Mem Reduct file onto `current`. `Ok(None)` when Mem Reduct has no settings file.
+pub fn import_memreduct(path: &Path, current: &Settings) -> Result<Option<Settings>, LoadError> {
+    Ok(read_ini(path)?.map(|t| current.merge_memreduct_ini(&t)))
 }
 
-/// Writes through a temp file in the same directory and renames it over the target.
+/// Writes the settings safely:
+/// * nothing is written when the file already holds exactly this content;
+/// * the previous file is kept as `ramkeeper.ini.bak` (one rolling copy), so a bad save or a bad
+///   edit can always be undone;
+/// * the new content goes to a freshly created temp file with a per-process name (never an existing
+///   file or link), is flushed, and replaces the target with one rename.
 pub fn save_atomic(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    let content = settings.to_ini();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("ini.tmp");
+    if std::fs::read(path).is_ok_and(|b| b == content.as_bytes()) {
+        return Ok(());
+    }
+    if path.is_file() {
+        let bak = path.with_extension("ini.bak");
+        let _ = std::fs::remove_file(&bak); // replace the backup itself, never write through a link
+        let _ = std::fs::copy(path, &bak);
+    }
+    let tmp = path.with_extension(format!("ini.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp); // a stale file or link of ours; removing a link does not follow it
     {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(settings.to_ini().as_bytes())?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -315,26 +410,128 @@ mod tests {
         assert_eq!(p.low_standby_bytes, 2 << 20);
     }
 
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ramkeeper-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
     #[test]
-    fn atomic_save_replaces_existing_file() {
-        let dir = std::env::temp_dir().join(format!("ramkeeper-test-{}", std::process::id()));
+    fn atomic_save_replaces_existing_file_and_leaves_no_temp_file() {
+        let dir = scratch("save");
         let path = dir.join("nested").join("ramkeeper.ini");
         let mut s = Settings::default();
         save_atomic(&path, &s).unwrap();
         s.load_percent = 77;
         save_atomic(&path, &s).unwrap();
         assert_eq!(load(&path).load_percent, 77);
-        assert!(!path.with_extension("ini.tmp").exists());
+        assert_eq!(leftovers(path.parent().unwrap()), vec!["ramkeeper.ini", "ramkeeper.ini.bak"], "only the file and its backup");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn oversized_file_is_ignored() {
-        let dir = std::env::temp_dir().join(format!("ramkeeper-big-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.ini");
-        std::fs::write(&path, format!("[ramkeeper]\nAutoreductValue=55\n{}", "x".repeat(70_000))).unwrap();
-        assert_eq!(load(&path), Settings::default());
+    fn the_previous_version_is_kept_as_a_backup_so_a_bad_save_can_be_undone() {
+        let dir = scratch("bak");
+        let path = dir.join("ramkeeper.ini");
+        let precious = Settings { timer_ignore: vec!["lark".into()], sysinternals_dir: r"D:\tools".into(), ..Default::default() };
+        save_atomic(&path, &precious).unwrap();
+        save_atomic(&path, &Settings::default()).unwrap(); // the bad save
+        assert_eq!(load(&path).timer_ignore, Vec::<String>::new());
+        assert_eq!(load(&path.with_extension("ini.bak")), precious, "the backup holds what was lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_identical_content_writes_nothing() {
+        let dir = scratch("same");
+        let path = dir.join("ramkeeper.ini");
+        let s = Settings { low_standby_mib: 123, ..Default::default() };
+        save_atomic(&path, &s).unwrap();
+        save_atomic(&path, &s).unwrap();
+        assert_eq!(leftovers(&dir), vec!["ramkeeper.ini"], "no backup is made when nothing changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_is_defaults_but_an_unusable_file_is_an_error() {
+        let dir = scratch("checked");
+        assert_eq!(load_checked(&dir.join("nope.ini")).unwrap(), Settings::default());
+        let big = dir.join("big.ini");
+        std::fs::write(&big, format!("[ramkeeper]\nAutoreductValue=55\n{}", "x".repeat(70_000))).unwrap();
+        assert!(matches!(load_checked(&big), Err(LoadError::TooLarge(_))));
+        assert_eq!(load(&big), Settings::default(), "read-only callers still get defaults");
+        assert!(matches!(load_checked(&dir), Err(LoadError::NotAFile)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_over_an_unusable_file_keeps_it_as_the_backup() {
+        let dir = scratch("keepbig");
+        let path = dir.join("ramkeeper.ini");
+        let original = format!("[ramkeeper]\nTimerIgnore=lark\n{}", "#".repeat(70_000));
+        std::fs::write(&path, &original).unwrap();
+        save_atomic(&path, &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(path.with_extension("ini.bak")).unwrap(), original, "nothing is lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_saved_by_other_editors_are_decoded() {
+        let text = "[ramkeeper]\r\nTimerIgnore=lark,surfshark\r\nLanguage=vi\r\n";
+        let utf8 = text.as_bytes().to_vec();
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(text.as_bytes());
+        let mut utf16le = vec![0xFF, 0xFE];
+        utf16le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut utf16be = vec![0xFE, 0xFF];
+        utf16be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let mut ansi = text.as_bytes().to_vec();
+        ansi.extend_from_slice(b"; caf\xE9\r\n"); // invalid UTF-8 byte, as an ANSI editor writes it
+        for (name, bytes) in [("utf8", utf8), ("utf8 bom", utf8_bom), ("utf16le", utf16le), ("utf16be", utf16be), ("ansi", ansi)] {
+            let s = Settings::from_ini(&decode_ini(&bytes));
+            assert_eq!(s.timer_ignore, vec!["lark".to_string(), "surfshark".to_string()], "{name}");
+            assert_eq!(s.language, "vi", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_recommendation_keeps_what_it_does_not_decide() {
+        let current = Settings {
+            language: "vi".into(),
+            timer_ignore: vec!["lark".into()],
+            sysinternals_dir: r"D:\tools".into(),
+            exclusions: vec!["mygame".into(), "steam".into()],
+            load_percent: 70,
+            ..Default::default()
+        };
+        let rec = Settings { load_percent: 90, low_standby_mib: 896, exclusions: vec!["steam".into(), "parsecd".into()], ..Default::default() };
+        let merged = current.with_recommendation(&rec);
+        assert_eq!((merged.load_percent, merged.low_standby_mib), (90, 896), "the decisions are applied");
+        assert_eq!(merged.language, "vi");
+        assert_eq!(merged.timer_ignore, vec!["lark".to_string()]);
+        assert_eq!(merged.sysinternals_dir, r"D:\tools");
+        assert_eq!(merged.exclusions, vec!["mygame".to_string(), "steam".to_string(), "parsecd".to_string()], "user's list first, no duplicates");
+    }
+
+    #[test]
+    fn importing_from_mem_reduct_does_not_wipe_other_settings() {
+        let dir = scratch("import");
+        let mr = dir.join("memreduct.ini");
+        std::fs::write(&mr, "[memreduct]\r\nAutoreductEnable=true\r\nAutoreductValue=96\r\n").unwrap();
+        let current = Settings { language: "vi".into(), timer_ignore: vec!["lark".into()], exclusions: vec!["steam".into()], ..Default::default() };
+        let merged = import_memreduct(&mr, &current).unwrap().unwrap();
+        assert!(merged.auto_enable);
+        assert_eq!(merged.load_percent, 96);
+        assert_eq!((merged.language.as_str(), merged.timer_ignore.clone(), merged.exclusions.clone()), ("vi", vec!["lark".to_string()], vec!["steam".to_string()]));
+        assert!(import_memreduct(&dir.join("absent.ini"), &current).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

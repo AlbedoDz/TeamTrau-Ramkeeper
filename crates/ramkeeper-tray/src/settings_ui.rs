@@ -469,12 +469,8 @@ fn optimize(hwnd: HWND) {
     match tune::detect() {
         Ok(machine) => {
             let rec = tune::recommend(&machine);
-            let cur = read(hwnd, &base);
-            // keep what the recommendation does not decide
-            let mut s = rec.settings.clone();
-            s.language = cur.language;
-            s.timer_ignore = cur.timer_ignore;
-            s.sysinternals_dir = cur.sysinternals_dir;
+            // keep what the recommendation does not decide (language, timer list, the user's own protected programs)
+            let s = read(hwnd, &base).with_recommendation(&rec.settings);
             fill(hwnd, &s);
             let body: Vec<String> = rec.texts(lang).iter().map(|r| format!("- {r}")).collect();
             message(hwnd, t.optimize_title, &body.join("\r\n\r\n"), MB_OK | MB_ICONINFORMATION);
@@ -490,23 +486,26 @@ fn apply_startup(hwnd: HWND) -> Vec<String> {
     let want_task = want_start && checked(hwnd, ID_NOUAC);
     let mut problems = Vec::new();
 
-    if want_start != initial.run_key {
+    // Pure plan: only what the user actually changed is touched (an orphan task is never deleted by a plain Save).
+    let plan = startup::plan(initial, want_start, want_task);
+    if let Some(write) = plan.run_key {
         let cmd = startup::run_command(&exe);
-        let result = startup::run_key_set(startup::RUN_VALUE, want_start.then_some(cmd.as_str()));
-        if let Err(e) = result {
+        if let Err(e) = startup::run_key_set(startup::RUN_VALUE, write.then_some(cmd.as_str())) {
             problems.push(format!("{}: {e}", t.err_runkey_failed));
         }
     }
-    if want_task != initial.task {
-        if want_task {
-            match startup::task_create(startup::TASK_NAME, &exe, t.desc_nouac) {
-                Ok(()) => {}
-                Err(TaskRefusal::UnprotectedLocation) => problems.push(t.err_unprotected.to_string()),
-                Err(TaskRefusal::NotElevated) => problems.push(t.err_not_elevated.to_string()),
-                Err(TaskRefusal::Failed(e)) => problems.push(format!("{}: {e}", t.err_task_failed)),
+    match plan.task {
+        startup::TaskStep::Leave => {}
+        startup::TaskStep::Create => match startup::task_create(startup::TASK_NAME, &exe, t.desc_nouac) {
+            Ok(()) => {}
+            Err(TaskRefusal::UnprotectedLocation) => problems.push(t.err_unprotected.to_string()),
+            Err(TaskRefusal::NotElevated) => problems.push(t.err_not_elevated.to_string()),
+            Err(TaskRefusal::Failed(e)) => problems.push(format!("{}: {e}", t.err_task_failed)),
+        },
+        startup::TaskStep::Delete => {
+            if let Err(e) = startup::task_delete(startup::TASK_NAME) {
+                problems.push(format!("{}: {e}", t.err_task_failed));
             }
-        } else if let Err(e) = startup::task_delete(startup::TASK_NAME) {
-            problems.push(format!("{}: {e}", t.err_task_failed));
         }
     }
     problems

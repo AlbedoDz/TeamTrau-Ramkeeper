@@ -327,6 +327,19 @@ pub fn cleaned_balloon(lang: Lang, ok: bool, gained: u64) -> String {
     }
 }
 
+/// Balloon when the settings file exists but could not be used.
+pub fn settings_unreadable(lang: Lang, error: &str) -> String {
+    match lang {
+        Lang::En => format!("The settings file could not be read ({error}). Defaults are in use for now; if you save, the old file is kept as ramkeeper.ini.bak."),
+        Lang::Vi => format!("Không đọc được file cài đặt ({error}). Tạm dùng mặc định; nếu bạn lưu, file cũ sẽ được giữ thành ramkeeper.ini.bak."),
+    }
+}
+
+/// Balloon when a change (such as the Auto-clean toggle) could not be saved.
+pub fn save_failed_balloon(lang: Lang, error: &str) -> String {
+    format!("{}: {error}", tr(lang).save_failed)
+}
+
 /// Balloon after the first run tuned the settings for this PC.
 pub fn first_run_balloon(lang: Lang, ram: u64, percent: u32, protected: usize) -> String {
     match lang {
@@ -382,5 +395,7 @@ mod tests {
         assert!(cleaned_balloon(Lang::Vi, true, 1 << 20).contains("Đã dọn"));
         assert!(cleaned_balloon(Lang::En, false, 1 << 20).contains("Cleaned with errors"));
         assert!(first_run_balloon(Lang::Vi, 24 << 30, 90, 2).contains("Đã tối ưu"));
+        assert!(settings_unreadable(Lang::Vi, "x").contains("ramkeeper.ini.bak") && settings_unreadable(Lang::En, "x").contains("ramkeeper.ini.bak"));
+        assert!(save_failed_balloon(Lang::Vi, "disk full").contains("Không lưu được cài đặt: disk full"));
     }
 }

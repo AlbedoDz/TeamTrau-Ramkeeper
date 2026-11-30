@@ -78,8 +78,20 @@ fn settings_path() -> Option<std::path::PathBuf> {
     config::default_path()
 }
 
-fn load_settings() -> Settings {
-    settings_path().map(|p| config::load(&p)).unwrap_or_default()
+/// Settings plus the reason the file could not be used (then the settings are the defaults and
+/// callers must not treat them as the user's choice).
+fn load_settings_checked() -> (Settings, Option<String>) {
+    match settings_path().map(|p| config::load_checked(&p)) {
+        Some(Ok(s)) => (s, None),
+        Some(Err(e)) => (Settings::default(), Some(e.to_string())),
+        None => (Settings::default(), None),
+    }
+}
+
+/// Shows a balloon on the tray icon.
+fn balloon(hwnd: HWND, text: &str) {
+    let icon = APP.with(|a| a.borrow().icon);
+    notify(NIM_MODIFY, hwnd, icon, "ramkeeper", Some(("ramkeeper", text)));
 }
 
 /// Draws a small icon with the percentage on a green/orange/red background.
@@ -281,9 +293,28 @@ fn apply_saved(s: Settings) {
     });
 }
 
-fn open_settings() {
-    let current = APP.with(|a| a.borrow().settings.clone());
-    settings_ui::open(current, apply_saved);
+/// Opens Settings on what is on disk now (not on what was loaded at start-up, which may be stale).
+/// An unusable file is never replaced by defaults: the user is told instead.
+fn open_settings(hwnd: HWND) {
+    match load_settings_checked() {
+        (fresh, None) => {
+            APP.with(|a| a.borrow_mut().settings = fresh.clone());
+            settings_ui::open(fresh, apply_saved);
+        }
+        (_, Some(error)) => balloon(hwnd, &strings::settings_unreadable(lang(), &error)),
+    }
+}
+
+/// Re-reads the file. If it cannot be used, what is in memory is kept (not reset to defaults).
+fn reload_settings(hwnd: HWND) {
+    match load_settings_checked() {
+        (fresh, None) => APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.settings = fresh;
+            app.percent = None;
+        }),
+        (_, Some(error)) => balloon(hwnd, &strings::settings_unreadable(lang(), &error)),
+    }
 }
 
 /// First run: no settings file yet, so size the settings for this machine and save them.
@@ -298,15 +329,25 @@ fn first_run_tune() -> Option<String> {
     Some(strings::first_run_balloon(rec.settings.lang(), machine.total_ram, rec.settings.load_percent, rec.settings.exclusions.len()))
 }
 
-fn toggle_auto() {
-    APP.with(|a| {
-        let mut app = a.borrow_mut();
-        app.settings.auto_enable = !app.settings.auto_enable;
-        if let Some(p) = settings_path() {
-            let _ = config::save_atomic(&p, &app.settings);
-        }
-        app.percent = None; // force the tooltip to refresh
-    });
+/// Flips Auto-clean as read-modify-write on the file itself, so a hand edit or another tool's change
+/// is not overwritten by stale settings held in memory. If the file is unusable or the save fails,
+/// nothing changes and the user is told.
+fn toggle_auto(hwnd: HWND) {
+    let Some(path) = settings_path() else { return };
+    let lang = lang();
+    let mut s = match config::load_checked(&path) {
+        Ok(s) => s,
+        Err(e) => return balloon(hwnd, &strings::settings_unreadable(lang, &e.to_string())),
+    };
+    s.auto_enable = !s.auto_enable;
+    match config::save_atomic(&path, &s) {
+        Ok(()) => APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.settings = s;
+            app.percent = None; // force the tooltip to refresh
+        }),
+        Err(e) => balloon(hwnd, &strings::save_failed_balloon(lang, &e.to_string())),
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -319,13 +360,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         },
         WM_COMMAND => match wparam & 0xFFFF {
             ID_CLEAN => manual_clean(hwnd),
-            ID_AUTO => toggle_auto(),
-            ID_SETTINGS => open_settings(),
-            ID_RELOAD => APP.with(|a| {
-                let mut app = a.borrow_mut();
-                app.settings = load_settings();
-                app.percent = None;
-            }),
+            ID_AUTO => toggle_auto(hwnd),
+            ID_SETTINGS => open_settings(hwnd),
+            ID_RELOAD => reload_settings(hwnd),
             // SAFETY: destroying our own window from its window procedure.
             ID_EXIT => unsafe {
                 DestroyWindow(hwnd);
@@ -425,9 +462,10 @@ fn main() {
     }
 
     let first_run_note = first_run_tune();
+    let (loaded, load_problem) = load_settings_checked();
     APP.with(|a| {
         let mut app = a.borrow_mut();
-        app.settings = load_settings();
+        app.settings = loaded;
         // SAFETY: plain registration of a window message.
         app.taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     });
@@ -467,13 +505,14 @@ fn main() {
         APP.with(|a| a.borrow_mut().icon = icon);
         notify(NIM_ADD, hwnd, icon, "ramkeeper", None);
         tick(hwnd);
-        if let Some(note) = &first_run_note {
-            let (icon, tip) = APP.with(|a| (a.borrow().icon, "ramkeeper".to_string()));
-            notify(NIM_MODIFY, hwnd, icon, &tip, Some(("ramkeeper", note)));
+        // A problem with the settings file matters more than the first-run note.
+        let startup_note = load_problem.map(|e| strings::settings_unreadable(lang(), &e)).or(first_run_note);
+        if let Some(note) = &startup_note {
+            balloon(hwnd, note);
         }
         SetTimer(hwnd, TIMER_ID, TICK_MS, None);
         if std::env::args().any(|a| a == "--settings") {
-            open_settings();
+            open_settings(hwnd);
         }
 
         let mut msg: MSG = core::mem::zeroed();
