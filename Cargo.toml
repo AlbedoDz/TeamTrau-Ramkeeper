@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
-windows-sys = "0.59"
+windows-sys = "0.61"
 
 [profile.release]
 opt-level = "s"
