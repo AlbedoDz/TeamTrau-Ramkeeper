@@ -20,7 +20,9 @@ use ramkeeper_core::startup::{self, TaskRefusal};
 use ramkeeper_core::tune;
 use ramkeeper_core::Areas;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, InvalidateRect, ScreenToClient, CLEARTYPE_QUALITY, COLOR_BTNFACE};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, InvalidateRect, RedrawWindow, ScreenToClient, CLEARTYPE_QUALITY, COLOR_BTNFACE, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, NMHDR, TCIF_TEXT, TCITEMW, TTTOOLINFOW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
@@ -319,7 +321,7 @@ fn create_controls(hwnd: HWND) {
 
     fill(hwnd, &current);
     fill_startup(hwnd);
-    show_page(0);
+    show_page(hwnd, 0);
 }
 
 // ------------------------------------------------------------------ reading and writing controls
@@ -461,15 +463,28 @@ fn refresh_nouac_enabled(hwnd: HWND) {
     unsafe { EnableWindow(GetDlgItem(hwnd, ID_NOUAC), i32::from(start && protected)) };
 }
 
-fn show_page(page: usize) {
-    STATE.with(|s| {
-        if let Some(st) = s.borrow().as_ref() {
-            for (h, p) in &st.pages {
-                // SAFETY: handles of our own child controls.
-                unsafe { ShowWindow(*h as HWND, if *p == page { SW_SHOW } else { SW_HIDE }) };
-            }
+/// Shows the controls of `page` and hides the others.
+///
+/// The window clips its children, and a group box is see-through, so the controls of the page being left
+/// would stay painted inside the group boxes of the next one (the background is never erased under a visible
+/// child). So: hide the old page, erase the page area while no control of the new page is visible yet, then
+/// show the new one.
+fn show_page(hwnd: HWND, page: usize) {
+    let Some((dpi, pages)) = with_state(|s| (s.dpi, s.pages.clone())) else { return };
+    // SAFETY: handles of our own child controls and our own window.
+    unsafe {
+        for (h, _) in pages.iter().filter(|(_, p)| *p != page) {
+            ShowWindow(*h as HWND, SW_HIDE);
         }
-    });
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut client);
+        // below the tab strip, above the description box (layout units at 96 dpi: 44 and 376)
+        let area = RECT { left: 0, top: 44 * dpi / 96, right: client.right, bottom: 376 * dpi / 96 };
+        RedrawWindow(hwnd, &area, null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        for (h, _) in pages.iter().filter(|(_, p)| *p == page) {
+            ShowWindow(*h as HWND, SW_SHOW);
+        }
+    }
 }
 
 fn update_description(hwnd: HWND, id: i32) {
@@ -647,7 +662,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if hdr.hwndFrom as usize == tab && hdr.code == TCN_SELCHANGE {
                 // SAFETY: plain message to the tab control.
                 let page = unsafe { SendMessageW(tab as HWND, TCM_GETCURSEL, 0, 0) };
-                show_page(page.max(0) as usize);
+                show_page(hwnd, page.max(0) as usize);
             }
         }
         // SAFETY: closing our own window from its window procedure.
@@ -773,5 +788,64 @@ mod tests {
         unsafe { DestroyWindow(hwnd) };
         pump();
         assert!(window().is_null());
+    }
+
+    /// What the window looks like on screen right now (the DWM copy, so stale pixels show up too).
+    fn snapshot(hwnd: HWND) -> Vec<u8> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        use windows_sys::Win32::Storage::Xps::PrintWindow;
+        // SAFETY: GDI calls on a live window; every object created here is released before returning.
+        unsafe {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(hwnd, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bmp);
+            PrintWindow(hwnd, dc, 2); // PW_RENDERFULLCONTENT
+            let mut info: BITMAPINFO = core::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..core::mem::zeroed() };
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(dc, bmp, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            pixels
+        }
+    }
+
+    fn settle() {
+        pump();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        pump();
+    }
+
+    #[test]
+    fn leaving_a_tab_leaves_nothing_of_it_behind() {
+        open(Settings::default(), |_| {});
+        let hwnd = window();
+        assert!(!hwnd.is_null(), "the settings window should open");
+        settle();
+
+        // memory areas straight from the first tab: the reference picture
+        show_page(hwnd, 1);
+        settle();
+        let clean = snapshot(hwnd);
+
+        // programs and startup first (their fields sit under the group boxes of other tabs), then back
+        for visited in [2, 3] {
+            show_page(hwnd, visited);
+            settle();
+            show_page(hwnd, 1);
+            settle();
+            assert!(snapshot(hwnd) == clean, "the memory tab after visiting page {visited} differs from a fresh one: something of that page was left on screen");
+        }
+        // SAFETY: closing our own window.
+        unsafe { DestroyWindow(hwnd) };
+        pump();
     }
 }
